@@ -1,0 +1,44 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test
+        run: |
+          pip install pyflakes bandit
+          pyflakes main.py tests scripts
+          bandit -q -ll main.py
+          python -m unittest discover -s tests
+      - name: Check the tag matches plugin.json
+        run: test "v$(python -c 'import json; print(json.load(open("plugin.json"))["version"])')" = "${GITHUB_REF_NAME}"
+      - name: Package
+        id: pkg
+        run: |
+          out=$(python scripts/package.py)
+          echo "$out"
+          echo "path=$(echo "$out" | python -c 'import json,sys; print(json.load(sys.stdin)["path"])')" >> "$GITHUB_OUTPUT"
+          echo "sha=$(echo "$out" | python -c 'import json,sys; print(json.load(sys.stdin)["sha256"])')" >> "$GITHUB_OUTPUT"
+      - name: Registry entry
+        run: |
+          python - <<'PY'
+          import json, os
+          tag = os.environ["GITHUB_REF_NAME"]; v = tag[1:]
+          entry = {"id": "databricks-sql", "source": {"url": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/databricks-sql-{v}.rgplugin",
+                   "sha256": "${{ steps.pkg.outputs.sha }}"}, "categories": ["Data", "Vector"]}
+          json.dump(entry, open("databricks-sql.json", "w"), indent=2)
+          PY
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "${{ steps.pkg.outputs.path }}" databricks-sql.json \
+            --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md. sha256: ${{ steps.pkg.outputs.sha }}"

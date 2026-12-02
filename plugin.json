@@ -1,8 +1,8 @@
 {
   "id": "databricks-sql",
   "name": "Databricks SQL",
-  "version": "0.4.0",
-  "description": "A Databricks panel for RustGIS: browse Unity Catalog for GEOMETRY / GEOGRAPHY tables, load them with your own parameters or as dynamic layers that re-query the view as you pan and zoom, run SQL, and ask Genie in plain English (when your account has Genie). Signs in with a Databricks CLI profile.",
+  "version": "0.5.0",
+  "description": "A Databricks panel for RustGIS: pick a CLI profile and SQL warehouse, browse Unity Catalog for GEOMETRY / GEOGRAPHY tables, and load them once or as dynamic layers that re-query the view as you pan and zoom (as H3 density when the view holds more rows than the limit). Layers refresh in place and come back with a saved project. Run SQL, ask Genie about a table or Genie One about the whole workspace, and have a model on your workspace explain the map. Signs in with a Databricks CLI profile.",
   "author": "Jhonatan Garrido-Lecca",
   "homepage": "https://github.com/garridolecca/rustgis-databricks",
   "license": "Apache-2.0",
@@ -27,9 +27,24 @@
       "id": "connect",
       "label": "Connect",
       "icon": "database",
-      "help": "Sign in with a Databricks CLI profile and a SQL warehouse.",
-      "params": "{\"profile\": \"CLI profile\", \"warehouse_id\": \"SQL warehouse id\"} (or the panel's form)",
-      "timeout": 180
+      "help": "Sign in with a Databricks CLI profile and a SQL warehouse (a stopped warehouse is started, with its progress shown).",
+      "params": "{\"profile\": \"CLI profile\", \"warehouse_id\": \"SQL warehouse id\"} (or the panel's dropdowns)",
+      "timeout": 300
+    },
+    {
+      "id": "pick-profile",
+      "label": "Choose\nProfile",
+      "icon": "database",
+      "help": "Choose a Databricks CLI profile and list its SQL warehouses.",
+      "params": "{\"profile\": \"CLI profile\"}",
+      "timeout": 120
+    },
+    {
+      "id": "pick-warehouse",
+      "label": "Choose\nWarehouse",
+      "icon": "database",
+      "help": "Choose a SQL warehouse and see whether it is running.",
+      "params": "{\"warehouse\": \"SQL warehouse id\"}"
     },
     {
       "id": "browse",
@@ -44,7 +59,7 @@
       "label": "Add\nTable",
       "icon": "add_layer",
       "help": "Add the selected table: once with your parameters, or as a dynamic layer that follows the map.",
-      "params": "{\"table\": \"catalog.schema.table\", \"mode\"?: \"fixed\"|\"dynamic\", \"geometry\"?: \"column\", \"limit\"?: 50000, \"in_view\"?: false}",
+      "params": "{\"table\": \"catalog.schema.table\", \"mode\"?: \"fixed\"|\"dynamic\", \"geometry\"?: \"column\", \"limit\"?: 10000, \"h3\"?: true, \"name\"?: \"layer name\", \"in_view\"?: false}",
       "timeout": 300
     },
     {
@@ -64,6 +79,14 @@
       "timeout": 300
     },
     {
+      "id": "refresh-layers",
+      "label": "Refresh\nLayers",
+      "icon": "refresh",
+      "help": "Re-query Databricks layers from the warehouse, in place (styling kept): the layers chosen in the Layers list, or all of them.",
+      "params": "{\"layers\"?: [\"layer name\"]}",
+      "timeout": 600
+    },
+    {
       "id": "stop-live",
       "label": "Stop\nDynamic",
       "icon": "close",
@@ -74,7 +97,7 @@
       "id": "sql-layer",
       "label": "SQL\nLayer",
       "icon": "sql",
-      "help": "Run a SELECT on the warehouse and add the result as a layer.",
+      "help": "Run a SELECT on the warehouse and add the result as a layer (or a table, when it has no geometry).",
       "params": "{\"sql\": \"SELECT ...\", \"name\"?: \"layer name\", \"geometry\"?: \"column\", \"limit\"?: 50000} (or the panel's SQL form)",
       "timeout": 300
     },
@@ -82,23 +105,45 @@
       "id": "ask-genie",
       "label": "Ask\nGenie",
       "icon": "assistant",
-      "help": "Ask Genie about the selected table in plain English; the result is mapped. Needs Genie (AI/BI) in your Databricks workspace. Greyed out when your account doesn't have it.",
-      "params": "{\"question\": \"\u2026\", \"table\"?: \"catalog.schema.table\", \"space\"?: \"Genie space id\"} (or the panel)",
-      "timeout": 360
+      "help": "Ask Genie in plain English: about the selected table (a Genie Agent made for it) or the whole workspace (Genie One). The result is mapped, or added as a table when it has no geometry. From the panel it runs in the background, showing its steps, with Cancel. Needs Genie (AI/BI) in your Databricks workspace.",
+      "params": "{\"question\": \"…\", \"scope\"?: \"table\"|\"workspace\" (Genie One), \"table\"?: \"catalog.schema.table\", \"space\"?: \"Genie space id\", \"wait\"?: true}",
+      "timeout": 660
     },
     {
       "id": "genie-follow",
       "label": "Genie\nFollow-up",
       "icon": "assistant",
       "help": "Ask the follow-up chosen in the panel. Needs Genie (AI/BI) in your Databricks workspace. Greyed out when your account doesn't have it.",
-      "params": "{\"followup\": \"f0\"}",
-      "timeout": 360
+      "params": "{\"followup\": \"f0\", \"wait\"?: true}",
+      "timeout": 660
+    },
+    {
+      "id": "genie-cancel",
+      "label": "Cancel\nGenie",
+      "icon": "close",
+      "help": "Stop the question Genie is working on.",
+      "params": "{}"
     },
     {
       "id": "genie-new",
       "label": "New Genie\nConversation",
       "icon": "assistant",
       "help": "Start a fresh Genie conversation. Needs Genie (AI/BI) in your Databricks workspace. Greyed out when your account doesn't have it.",
+      "params": "{}"
+    },
+    {
+      "id": "explain",
+      "label": "Explain\nthis Map",
+      "icon": "assistant",
+      "help": "Send the map and its layers to an image-capable model on your Databricks workspace (Foundation Model APIs) and get an explanation. No API key: your CLI profile signs in.",
+      "params": "{\"model\"?: \"databricks-claude-sonnet-4-6\", \"prompt\"?: \"Explain this map\"|\"Patterns and outliers\"|…, \"question\"?: \"your own question\", \"wait\"?: true}",
+      "timeout": 300
+    },
+    {
+      "id": "explain-cancel",
+      "label": "Cancel\nExplain",
+      "icon": "close",
+      "help": "Stop explaining the map.",
       "params": "{}"
     },
     {
@@ -112,8 +157,8 @@
       "id": "section",
       "label": "Panel\nSection",
       "icon": "info",
-      "help": "Switch the panel between Tables, SQL and Genie.",
-      "params": "{\"section\": \"tables\"|\"sql\"|\"genie\"}"
+      "help": "Switch the panel between Tables, SQL, Genie and Explain.",
+      "params": "{\"section\": \"tables\"|\"sql\"|\"genie\"|\"explain\"}"
     },
     {
       "id": "mode",
@@ -134,7 +179,7 @@
   "panel": {
     "title": "Databricks",
     "icon": "database",
-    "help": "Browse Unity Catalog, load spatial tables (fixed or dynamic), run SQL and ask Genie.",
+    "help": "Browse Unity Catalog, load spatial tables (once or following the map), run SQL, ask Genie, and explain the map.",
     "state": "panel-state",
     "items": [
       {
@@ -154,6 +199,10 @@
           {
             "id": "genie",
             "label": "Genie"
+          },
+          {
+            "id": "explain",
+            "label": "Explain"
           }
         ]
       },
@@ -161,12 +210,21 @@
         "kind": "text",
         "id": "status",
         "label": "Connection",
-        "text": "Not connected. Enter a Databricks CLI profile and a SQL warehouse ID, then Connect."
+        "text": "Not connected. Choose a Databricks CLI profile and a SQL warehouse, then Connect."
       },
       {
-        "kind": "form",
-        "id": "conn",
-        "label": "Sign in"
+        "kind": "choice",
+        "id": "profile",
+        "label": "CLI profile",
+        "command": "pick-profile",
+        "help": "A profile in ~/.databrickscfg. Sign one in with: databricks auth login --profile <name>"
+      },
+      {
+        "kind": "choice",
+        "id": "warehouse",
+        "label": "SQL warehouse",
+        "command": "pick-warehouse",
+        "help": "Running warehouses come first. A stopped one is started when you Connect."
       },
       {
         "kind": "button",
@@ -236,7 +294,7 @@
       {
         "kind": "pick",
         "id": "area",
-        "label": "Add table inside a box\u2026",
+        "label": "Add table inside a box…",
         "shape": "box",
         "command": "add-in-box"
       },
@@ -244,6 +302,12 @@
         "kind": "button",
         "command": "refresh-live",
         "label": "Refresh now"
+      },
+      {
+        "kind": "button",
+        "command": "refresh-layers",
+        "label": "Refresh layers",
+        "help": "Re-query Databricks layers in place: the ones chosen in the Layers list, or all of them."
       },
       {
         "kind": "button",
@@ -274,6 +338,12 @@
       },
       {
         "kind": "button",
+        "command": "genie-cancel",
+        "label": "Cancel",
+        "help": "Stop the question Genie is working on."
+      },
+      {
+        "kind": "button",
         "command": "genie-new",
         "label": "New conversation",
         "help": "Needs Genie (AI/BI) in your Databricks workspace. Greyed out when your account doesn't have it."
@@ -282,7 +352,7 @@
         "kind": "text",
         "id": "genie-answer",
         "label": "Genie's answer",
-        "text": "\u2014"
+        "text": "—"
       },
       {
         "kind": "choice",
@@ -292,10 +362,32 @@
         "help": "Choose one to ask it. Needs Genie (AI/BI) in your Databricks workspace. Greyed out when your account doesn't have it."
       },
       {
+        "kind": "form",
+        "id": "explainform",
+        "label": "Explain this Map",
+        "help": "Sends a picture of the map and its layers to a model on your Databricks workspace (Foundation Model APIs)."
+      },
+      {
+        "kind": "button",
+        "command": "explain",
+        "label": "Explain this map"
+      },
+      {
+        "kind": "button",
+        "command": "explain-cancel",
+        "label": "Cancel"
+      },
+      {
+        "kind": "text",
+        "id": "explain-answer",
+        "label": "Explanation",
+        "text": "—"
+      },
+      {
         "kind": "text",
         "id": "result",
         "label": "Last result",
-        "text": "\u2014"
+        "text": "—"
       }
     ]
   },

@@ -1,0 +1,24 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Lint and security scan
+        run: |
+          pip install pyflakes bandit
+          pyflakes main.py tests scripts
+          bandit -q -ll main.py
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Package
+        run: python scripts/package.py
