@@ -2,7 +2,18 @@
 
 What changed in each release of the Databricks SQL plugin for RustGIS, newest first.
 
-## v0.5.0 (unreleased)
+## v0.5.1 (unreleased)
+
+### Lakehouse Real-Time warehouses
+- Works with **Lakehouse//RT** (Beta) warehouses. The plugin now installs `databricks-sql-connector[pyarrow,kernel]>=4.9`, which detects a Real-Time warehouse and talks to it through the Statement Execution API instead of Thrift.
+- They show up as **Real-Time** in the warehouse dropdown, not "Serverless".
+- Dynamic-layer view queries: ~100 ms p50 on Real-Time vs ~300 ms on a serverless Pro warehouse (same table, same queries).
+- Tested with RustGIS 0.10.0.
+
+### Docs
+- The command-line example no longer ends with a `layer.symbology` quantile step, which fails on stream layers.
+
+## v0.5.0
 
 ### H3 density over the row limit
 - When a dynamic layer's view holds more rows than the limit, the warehouse counts them per **H3 cell**, sized to the zoom, and a companion **"\<table\> (density)"** layer shows the cells in graduated colours. Zoom in and the points come back.

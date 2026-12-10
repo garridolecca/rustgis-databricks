@@ -226,7 +226,9 @@ def list_warehouses(profile):
     out = []
     for wh in w.warehouses.list():
         state = getattr(wh.state, "value", str(wh.state or "UNKNOWN"))
-        kind = "Serverless" if wh.enable_serverless_compute else (getattr(wh.warehouse_type, "value", "") or "").title() or "Classic"
+        wtype = getattr(wh.warehouse_type, "value", wh.warehouse_type) or ""
+        kind = ("Real-Time" if str(wtype).upper() == "REALTIME"      # Lakehouse//RT: low-latency reads, via the kernel
+                else "Serverless" if wh.enable_serverless_compute else str(wtype).title() or "Classic")
         out.append({"id": wh.id, "name": wh.name, "state": state,
                     "label": f"{wh.name} · {kind} {wh.cluster_size or ''}".strip() + f" · {state.lower()}"})
     out.sort(key=lambda x: (x["state"] != "RUNNING", x["name"].lower()))

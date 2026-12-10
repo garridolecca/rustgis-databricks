@@ -82,6 +82,15 @@ It is the RustGIS counterpart to the
 Tested: refreshes take **0.3–0.8 s** on a customer table, from 238 to 1,207 rows (it was 1.6–3.3 s in v0.3).
 On a dense road network of 127k line segments, refreshes take 0.7–1.7 s at the 10,000-row cap.
 
+**Faster on Lakehouse//RT:** a [Lakehouse Real-Time](https://docs.databricks.com/aws/en/compute/sql-warehouse/real-time)
+warehouse (Beta) is built for exactly this kind of small, selective, repeated read. Pick one in the warehouse dropdown
+(it's labelled **Real-Time**) and nothing else changes. On the same LA customer table, the view queries a dynamic
+layer sends took **~100 ms at p50 (p90 ~110 ms) on Real-Time, against ~300 ms (p90 ~360 ms) on a serverless Pro
+warehouse**, for the lon/lat fast path, `ST_INTERSECTS` and the H3 density query alike.
+Lakehouse//RT doesn't support a few spatial functions (`ST_BUFFER`, `ST_SIMPLIFY`, `ST_CONCAVEHULL`,
+`ST_UNION_AGG`, `ST_ENVELOPE_AGG` and the H3 tessellation ones). The plugin's own queries use none of them; your
+own SQL or Genie's may, and then the warehouse says so.
+
 **Quiet by design:**
 - Panel clicks don't pop up dialogs; results appear in the panel's **Last result** line.
 - Routine refreshes are silent.
@@ -156,7 +165,7 @@ agents can use them). Explicit parameters win over the panel's values:
 ## Requirements
 
 - **RustGIS:** 0.8.0 or later, desktop or command line. This is a process plugin, so it doesn't run in the web app.
-- **Databricks:** a workspace with a SQL warehouse (serverless or pro). You need `CAN USE` on the warehouse, plus
+- **Databricks:** a workspace with a SQL warehouse (serverless, pro or Lakehouse Real-Time). You need `CAN USE` on the warehouse, plus
   `USE CATALOG`, `USE SCHEMA` and `SELECT` on the tables.
 - **Sign-in:** the [Databricks CLI](https://docs.databricks.com/dev-tools/cli/) logged in once, for example
   `databricks auth login --host https://<your-workspace> --profile my-workspace`.
@@ -252,6 +261,11 @@ Tested on Nov 25, 2026 with RustGIS 0.8.0 on macOS (arm64), against a Databricks
 
 Installing from the packaged `.rgplugin`, in a clean plugins folder, was tested too.
 
+Re-tested on Dec 10, 2026 with **RustGIS 0.10.0** (macOS arm64): every command above passes on a serverless Pro
+warehouse and on a **Lakehouse Real-Time** warehouse. That covers connect, browse, dynamic layers with H3 density,
+box, SQL layers (GEOMETRY and WKT), tables, Refresh layers, Genie, Genie One, Explain this Map, save, reopen and render.
+Real-Time needs the connector's `kernel` extra (0.5.1); without it, Connect fails with an ImportError.
+
 ## How it works
 
 - **Plugin model:** a RustGIS [session process plugin](https://github.com/opengeos/RustGIS/blob/main/docs/plugins.md#process-plugins).
@@ -273,7 +287,6 @@ Installing from the packaged `.rgplugin`, in a clean plugins folder, was tested 
 - **Not built, on purpose:**
   - *One layer per geometry type:* RustGIS draws mixed points, lines and polygons in one layer.
   - *Genie's charts:* RustGIS panels have no chart widget.
-  - *Lakehouse Real-Time warehouses:* they need a separate kernel.
 - **Planned:** writing edits back to Lakebase / PostGIS.
 
 ## Contributing

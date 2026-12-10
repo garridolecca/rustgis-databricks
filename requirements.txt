@@ -1,2 +1,2 @@
-databricks-sql-connector[pyarrow]>=4.0,<5
+databricks-sql-connector[pyarrow,kernel]>=4.9,<5
 databricks-sdk>=0.50,<1

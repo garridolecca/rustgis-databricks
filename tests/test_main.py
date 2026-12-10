@@ -97,5 +97,26 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(manifest["version"], m.VERSION)
 
 
+class WarehouseTests(unittest.TestCase):
+    def test_real_time_warehouses_are_labelled(self):
+        """Lakehouse//RT warehouses are serverless too, but the dropdown must tell them apart."""
+        import types
+        from unittest import mock
+
+        def wh(i, name, wtype, serverless, state="RUNNING"):
+            return types.SimpleNamespace(id=i, name=name, cluster_size="Small", enable_serverless_compute=serverless,
+                                         warehouse_type=types.SimpleNamespace(value=wtype),
+                                         state=types.SimpleNamespace(value=state))
+        listed = [wh("1", "rt", "REALTIME", True), wh("2", "pro", "PRO", True), wh("3", "old", "CLASSIC", False, "STOPPED")]
+        sdk = types.ModuleType("databricks.sdk")
+        sdk.WorkspaceClient = lambda config: types.SimpleNamespace(warehouses=types.SimpleNamespace(list=lambda: listed))
+        with mock.patch.dict(sys.modules, {"databricks": types.ModuleType("databricks"), "databricks.sdk": sdk}), \
+                mock.patch.object(m, "sdk_config", lambda p: None):
+            labels = {w["id"]: w["label"] for w in m.list_warehouses("p")}
+        self.assertIn("Real-Time", labels["1"])
+        self.assertIn("Serverless", labels["2"])
+        self.assertIn("Classic", labels["3"])
+
+
 if __name__ == "__main__":
     unittest.main()
