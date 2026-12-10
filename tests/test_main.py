@@ -118,5 +118,27 @@ class WarehouseTests(unittest.TestCase):
         self.assertIn("Classic", labels["3"])
 
 
+class RealTimeTests(unittest.TestCase):
+    def tearDown(self):
+        m.CONN.pop("rt", None)
+
+    def test_unsupported_functions_are_caught_only_on_real_time(self):
+        q = "SELECT st_buffer(geom, 10) AS g, 'st_simplify(' AS s FROM t -- st_union_agg(x)"
+        m.CONN["rt"] = False
+        self.assertTrue(m.clean_sql(q))
+        m.CONN["rt"] = True
+        with self.assertRaises(RuntimeError) as cm:
+            m.clean_sql(q)
+        self.assertIn("ST_BUFFER", str(cm.exception))
+        self.assertNotIn("ST_SIMPLIFY", str(cm.exception))      # inside a string
+        self.assertNotIn("ST_UNION_AGG", str(cm.exception))     # inside a comment
+        self.assertTrue(m.clean_sql("SELECT st_dwithin(a, b, 100) FROM t"))
+
+    def test_real_time_follows_the_map_closely(self):
+        m.CONN["rt"] = True
+        self.assertLess(m.debounce_s(), m.DEBOUNCE_S)
+        self.assertLess(m.pad([0, 0, 10, 10])[2], m.pad([0, 0, 10, 10], m.PAD)[2])
+
+
 if __name__ == "__main__":
     unittest.main()

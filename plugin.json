@@ -71,6 +71,14 @@
       "timeout": 300
     },
     {
+      "id": "add-tiles",
+      "label": "Add as\nVector Tiles",
+      "icon": "add_layer",
+      "help": "Cut the selected table (or the SQL form's query) into vector tiles once: one query, then an MBTiles pyramid RustGIS draws at every zoom without re-querying. For big line and polygon tables.",
+      "params": "{\"table\"?: \"catalog.schema.table\", \"sql\"?: \"SELECT ...\", \"name\"?: \"layer name\", \"geometry\"?: \"column\", \"limit\"?: 1000000, \"minzoom\"?: 0-22, \"maxzoom\"?: 0-22} (or the panel's selection)",
+      "timeout": 1800
+    },
+    {
       "id": "refresh-live",
       "label": "Refresh\nDynamic",
       "icon": "refresh",
@@ -292,6 +300,11 @@
         "label": "Add to map"
       },
       {
+        "kind": "button",
+        "command": "add-tiles",
+        "label": "Add as vector tiles"
+      },
+      {
         "kind": "pick",
         "id": "area",
         "label": "Add table inside a box…",
@@ -391,5 +404,8 @@
       }
     ]
   },
-  "session": true
+  "session": true,
+  "skills": [
+    "databricks-map"
+  ]
 }

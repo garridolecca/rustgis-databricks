@@ -6,7 +6,7 @@ import sys
 import zipfile
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-FILES = ["plugin.json", "main.py", "requirements.txt", "README.md", "CHANGELOG.md", "LICENSE"]
+FILES = ["plugin.json", "main.py", "tiles.py", "requirements.txt", "README.md", "CHANGELOG.md", "LICENSE"]
 
 
 def main():
@@ -15,6 +15,8 @@ def main():
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for f in FILES:
             z.write(os.path.join(ROOT, f), f)
+        for name in json.load(open(os.path.join(ROOT, "plugin.json"), encoding="utf-8")).get("skills", []):
+            z.write(os.path.join(ROOT, "skills", name, "SKILL.md"), f"skills/{name}/SKILL.md")
     digest = hashlib.sha256(open(out, "rb").read()).hexdigest()
     print(json.dumps({"path": out, "version": version, "sha256": digest}))
 

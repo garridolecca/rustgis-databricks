@@ -18,6 +18,7 @@ Three things live here:
 
 Sign-in goes through the Databricks SDK and a Databricks CLI profile; the plugin never stores a token.
 """
+import collections
 import decimal
 import itertools
 import json
@@ -37,6 +38,8 @@ MAX_ROWS = 200_000
 DEFAULT_LIMIT = 10_000     # per view for dynamic layers: a screenful, fast to fetch
 PAD = 0.25                 # dynamic layers fetch 25% beyond the view, so small pans don't re-query
 DEBOUNCE_S = 0.25          # re-query this long after the map stops moving
+RT_PAD, RT_DEBOUNCE_S = 0.10, 0.10   # Lakehouse Real-Time answers a view in ~0.1 s: follow the map closely, fetch less
+SLOW_VIEW_S = 0.8          # refreshes slower than this (median) on another warehouse type: suggest a Real-Time one
 def _cache_dir():
     """A folder that outlives a restart (the system temp folder is purged), so saved projects find their layers."""
     if sys.platform == "darwin":
@@ -132,7 +135,7 @@ def notify(text, error=False):
         pass
 
 
-BIG_KEYS = ("tree", "catalogs", "warehouses")        # can pass RustGIS's 64 KiB settings cap on a big metastore: kept in a file
+BIG_KEYS = ("tree", "catalogs", "warehouses", "trees")        # can pass RustGIS's 64 KiB settings cap on a big metastore: kept in a file
 
 
 def _read_json(path, default):
@@ -229,7 +232,7 @@ def list_warehouses(profile):
         wtype = getattr(wh.warehouse_type, "value", wh.warehouse_type) or ""
         kind = ("Real-Time" if str(wtype).upper() == "REALTIME"      # Lakehouse//RT: low-latency reads, via the kernel
                 else "Serverless" if wh.enable_serverless_compute else str(wtype).title() or "Classic")
-        out.append({"id": wh.id, "name": wh.name, "state": state,
+        out.append({"id": wh.id, "name": wh.name, "state": state, "type": str(wtype).upper(),
                     "label": f"{wh.name} · {kind} {wh.cluster_size or ''}".strip() + f" · {state.lower()}"})
     out.sort(key=lambda x: (x["state"] != "RUNNING", x["name"].lower()))
     return out[:1000]
@@ -308,7 +311,7 @@ def current():
         s = settings()
         if not s.get("profile") or not s.get("warehouse_id"):
             raise RuntimeError("Not connected yet: in the Databricks panel, enter a CLI profile and a warehouse ID, then Connect.")
-        CONN.update(profile=s["profile"], warehouse_id=s["warehouse_id"])
+        CONN.update(profile=s["profile"], warehouse_id=s["warehouse_id"], rt=bool(s.get("rt")))
     c, host = get_conn()
     return _Pooled(c), host
 
@@ -342,7 +345,16 @@ def map_extent():
     return (call("map.extent") or {}).get("extent")
 
 
-def pad(b, f=PAD):
+def view_pad():
+    return RT_PAD if CONN.get("rt") else PAD
+
+
+def debounce_s():
+    return RT_DEBOUNCE_S if CONN.get("rt") else DEBOUNCE_S
+
+
+def pad(b, f=None):
+    f = view_pad() if f is None else f
     w, s, e, n = b
     dx, dy = (e - w) * f, (n - s) * f
     return [max(w - dx, -180.0), max(s - dy, -89.9), min(e + dx, 180.0), min(n + dy, 89.9)]
@@ -379,7 +391,23 @@ def clean_sql(text):
     bare = re.sub(r"--[^\n]*|/\*.*?\*/", " ", bare, flags=re.S)
     if ";" in bare:
         raise RuntimeError("Only one SQL statement can be a layer: remove the extra ';'.")
+    if CONN.get("rt"):
+        bad = rt_unsupported(bare)
+        if bad:
+            raise RuntimeError(f"Lakehouse Real-Time warehouses don't support {', '.join(bad)}. Pick a Serverless or Pro "
+                               "warehouse in the list and Connect, or rewrite the query (for a distance filter, "
+                               "ST_DWITHIN or ST_DISTANCESPHERE work everywhere).")
     return text
+
+
+RT_UNSUPPORTED = ("st_buffer", "st_concavehull", "st_simplify", "st_envelope_agg", "st_union_agg",
+                  "h3_tessellateaswkb", "h3_try_tessellateaswkb", "h3_getpentagoncellids")
+
+
+def rt_unsupported(sql_text):
+    """Functions in this (string- and comment-free) SQL that Lakehouse Real-Time warehouses don't run."""
+    found = {m.group(1).lower() for m in re.finditer(r"\b([A-Za-z_][\w]*)\s*\(", sql_text or "")}
+    return [f.upper() for f in RT_UNSUPPORTED if f in found]
 
 
 def describe(cur, source_sql):
@@ -575,8 +603,8 @@ def load(source_sql, geom_col, name, limit, bbox=None, label=None, zoom=True):
 def place(name, source_sql, geom_col, fc, cols, trunc, limit, bbox=None, label=None, zoom=True, host=None, t0=None):
     """Main thread: write fetched rows to a registered GeoPackage, add it, style it by its measure, zoom to it."""
     t0 = t0 or time.time()
-    name = unique_name(name)
-    path = new_layer_path(label or name)
+    name = unique_name(name, source_sql, "fixed")
+    path = reuse_path(name, source_sql, "fixed", label or name)
     types = gpkg_types(cols)
     b = fc_bounds(fc)
     spec = {"kind": "fixed", "source": source_sql, "geom": geom_col, "limit": limit, "bbox": bbox, "path": path,
@@ -724,20 +752,37 @@ def register(name, spec):
         log(f"Couldn't save the layer registry: {e}")
 
 
-def unique_name(base):
+def same_source(entry, source, kind):
+    """A registry entry for exactly this query on this warehouse, whose file is still there."""
+    return (bool(entry) and source is not None and entry.get("source") == source and entry.get("kind") == kind
+            and entry.get("profile") == CONN.get("profile") and entry.get("warehouse_id") == CONN.get("warehouse_id")
+            and os.path.exists(entry.get("path") or ""))
+
+
+def unique_name(base, source=None, kind=None):
     """RustGIS renames a clash 'Name (2)'; choosing the name ourselves keeps the registry in step. Names saved by
-    other projects count too, so a registered name always means one source and one file."""
+    other projects count too, so a registered name always means one source and one file. The exception: a name
+    registered for the very same source (a script run again) is reused, with its file (see reuse_path)."""
     try:
         have = {l.get("name") for l in call("host.layers") or []}
     except Exception:
         have = set()
-    have |= {k for k, v in registry().items() if os.path.exists(v.get("path") or "")}   # names in other projects too
+    reg = registry()
+    if base not in have and same_source(reg.get(base), source, kind):
+        return base
+    have |= {k for k, v in reg.items() if os.path.exists(v.get("path") or "")}   # names in other projects too
     if base not in have:
         return base
     n = 2
     while f"{base} {n}" in have:
         n += 1
     return f"{base} {n}"
+
+
+def reuse_path(name, source, kind, label):
+    """The registered file of this same source under this name (so every project showing it stays in step), or a new one."""
+    e = registry().get(name)
+    return e["path"] if same_source(e, source, kind) else new_layer_path(label)
 
 
 def dq(name):
@@ -998,7 +1043,7 @@ def start_live(table, geom, limit, h3=True, name=None, source=None, label=None):
                     except Exception:
                         pass
                     unregister(old)
-    name = unique_name(base)
+    name = unique_name(base, source, "dynamic")
     ext = map_extent()
     if not ext:
         raise RuntimeError("Couldn't read the map's extent.")
@@ -1016,7 +1061,7 @@ def start_live(table, geom, limit, h3=True, name=None, source=None, label=None):
             job.update(box=pad(ext), res=h3_res(pad(ext)))
             r = view_query(job)
     cols = (SCHEMA.get((source, geom)) or (None,))[0] or fetch(source, geom, 1, None, wkb=True)[3]
-    path = new_layer_path(label)
+    path = reuse_path(name, source, "dynamic", label)
     L = {"source": source, "geom": geom, "limit": limit, "path": path, "types": gpkg_types(cols), "h3": h3,
          "dens": unique_name(name.replace(" (dynamic)", "") + " (density)"), "dens_path": path[:-5] + "-h3.gpkg",
          "dens_added": False, "pts_n": 0, "dens_n": 0, "seq": job["seq"], "applied": job["seq"], "label": label}
@@ -1093,7 +1138,26 @@ def apply_results():
         elif r["truncated"] and not was[1]:
             notify(f"{name}: showing the first {L['limit']:,} rows here. Zoom in to see everything.")
         done.append(view_note(name, L) + f", {r['secs']:.1f} s")
+        TIMES.append(r["secs"])
+        suggest_real_time()
     return done
+
+
+TIMES = collections.deque(maxlen=12)       # recent dynamic-refresh times on this warehouse
+
+
+def suggest_real_time():
+    """Once per session: refreshes are slow here and the workspace has a Lakehouse Real-Time warehouse, so say so."""
+    if CONN.get("rt") or len(TIMES) < 6 or ("rt-tip",) in _warned:
+        return
+    med = sorted(TIMES)[len(TIMES) // 2]
+    if med < SLOW_VIEW_S:
+        return
+    rts = [w for w in (settings().get("warehouses") or {}).get("list") or [] if w.get("type") == "REALTIME"]
+    _warned.add(("rt-tip",))
+    if rts:
+        notify(f"Map refreshes take {med:.1f} s here. '{rts[0]['name']}' is a Lakehouse Real-Time warehouse, built for "
+               "this: pick it in the warehouse list and Connect (about 0.1 s per view in our tests).")
 
 
 def refresh_live(force=False, wait=20, only=None):
@@ -1192,7 +1256,7 @@ def live_text():
 
 
 # ---------------------------------------------------------------------------- Genie
-RULES_VERSION = "r2"          # bump when GENIE_RULES change, so cached spaces are recreated with the new instructions
+RULES_VERSION = "r3"          # bump when GENIE_RULES change, so cached spaces are recreated with the new instructions
 GENIE_RULES = [
     "This Genie space answers questions for a GIS user in RustGIS, who sees every result on a map.\n",
     "ALWAYS return something the map can draw: keep the table's GEOMETRY column (or ST_ASWKT(geometry) AS wkt), "
@@ -1204,6 +1268,8 @@ GENIE_RULES = [
     "Coordinates are longitude/latitude degrees (SRID 4326, or 0 meaning lon/lat). For distances in metres use "
     "ST_DISTANCESPHERE(a, b) (e.g. ST_DISTANCESPHERE(s.geometry, c.geometry) <= 3000); never compare ST_DISTANCE on degrees with metres. "
     "Areas in m²: ST_AREA on ST_TRANSFORM(geom, 3857) is approximate; prefer counts per H3 cell.\n",
+    "Avoid ST_BUFFER, ST_SIMPLIFY, ST_CONCAVEHULL, ST_UNION_AGG and ST_ENVELOPE_AGG (some warehouses can't run them): "
+    "for 'within N metres' use ST_DWITHIN or ST_DISTANCESPHERE(a, b) <= N instead of a buffer.\n",
     "In your text answer, give a two-sentence insight and then two short, concrete recommendations.\n",
 ]
 
@@ -1808,8 +1874,8 @@ def explain_items():
 
 # ---------------------------------------------------------------------------- panel helpers
 SECTIONS = {"tables": ["status", "profile", "warehouse", "connect", "catalog", "tables", "selected", "mode", "modehelp", "opts", "in-view",
-                       "add-table", "area", "refresh-live", "refresh-layers", "stop-live"],
-            "sql": ["status", "sqlform", "sql-layer"],
+                       "add-table", "add-tiles", "area", "refresh-live", "refresh-layers", "stop-live"],
+            "sql": ["status", "sqlform", "sql-layer", "add-tiles"],
             "genie": ["status", "selected", "genieform", "ask-genie", "genie-cancel", "genie-new", "genie-answer", "followups"],
             "explain": ["status", "explainform", "explain", "explain-cancel", "explain-answer"]}
 ALL_ITEMS = sorted({i for v in SECTIONS.values() for i in v})
@@ -1923,10 +1989,11 @@ def pick(params, panel, key, form=None, field=None):
     return panel.get(key)
 
 
-def list_spatial(cat, sch=""):
+def list_spatial(cat, sch="", quiet=False):
     if not re.fullmatch(r"[\w\-]+", cat) or (sch and not re.fullmatch(r"[\w\-]+", sch)):
         raise RuntimeError("Catalog and schema names: letters, digits, _ and - only.")
-    progress(f"Listing spatial tables in {cat}…")
+    if not quiet:
+        progress(f"Listing spatial tables in {cat}…")
     conn, _ = current()
     try:
         cur = conn.cursor()
@@ -1940,6 +2007,94 @@ def list_spatial(cat, sch=""):
     finally:
         conn.close()
     return tree_nodes(rows)
+
+
+def tree_key(host, cat):
+    return f"{host}|{cat}"
+
+
+def cached_tree(s, cat):
+    """The last spatial-table tree seen for this workspace and catalog (shown at once; refreshed in the background)."""
+    return ((s.get("trees") or {}).get(tree_key(s.get("host"), cat)) or {}).get("nodes")
+
+
+def remember_tree(s, cat, nodes):
+    trees = dict(s.get("trees") or {})
+    trees[tree_key(s.get("host"), cat)] = {"nodes": nodes, "at": time.time()}
+    if len(trees) > 40:                        # keep the 40 most recent catalogs
+        trees = dict(sorted(trees.items(), key=lambda kv: kv[1].get("at", 0))[-40:])
+    return trees
+
+
+META = {"job": None, "note": None}
+
+
+class MetaJob:
+    """Background: the catalog list and a catalog's spatial tables. On a big metastore these are the slow part of
+    Connect (SHOW CATALOGS ~6 s, the information_schema scan ~20 s), so the panel shows the cached tree meanwhile.
+    The thread never calls RustGIS: the main loop applies the result (meta_tick)."""
+    def __init__(self, catalog, want_catalogs=True):
+        self.key = (CONN.get("profile"), CONN.get("warehouse_id"))
+        self.catalog, self.want_catalogs = catalog, want_catalogs
+        self.catalogs = self.nodes = self.error = None
+        self.done = self.applied = False
+        self.t0 = time.time()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        try:
+            if self.want_catalogs:
+                c, _ = get_conn()
+                cur = c.cursor()
+                cur.execute("SHOW CATALOGS")
+                self.catalogs = sorted(r[0] for r in cur.fetchall()
+                                       if r[0] not in ("system", "__databricks_internal", "samples"))[:1000]
+            if self.catalog:
+                self.nodes = list_spatial(self.catalog, quiet=True)
+        except Exception as e:
+            self.error = e
+        finally:
+            close_thread_conn()
+            self.done = True
+
+
+def start_meta(catalog, want_catalogs=True):
+    j = META["job"]
+    if j is not None and not j.done and j.catalog == catalog and j.want_catalogs >= want_catalogs \
+            and j.key == (CONN.get("profile"), CONN.get("warehouse_id")):
+        return j                               # the same refresh is already running
+    META["job"] = MetaJob(catalog, want_catalogs)
+    return META["job"]
+
+
+def meta_running(catalog=None):
+    j = META["job"]
+    return j is not None and not j.done and (catalog is None or j.catalog == catalog)
+
+
+def meta_tick():
+    """Main loop: save a finished background listing and redraw the panel."""
+    j = META["job"]
+    if j is None or j.applied or not j.done:
+        return
+    j.applied = True
+    if j.key != (CONN.get("profile"), CONN.get("warehouse_id")):
+        return                                  # connected elsewhere since: stale
+    if j.error is not None:
+        META["note"] = f"Couldn't list {j.catalog or 'the catalogs'}: {str(j.error).splitlines()[0][:200]}"
+        notify(META["note"], error=True)
+        push_panel()
+        return
+    s = settings()
+    upd = {}
+    if j.catalogs is not None:
+        upd["catalogs"] = j.catalogs
+    if j.nodes is not None and (s.get("catalog") in (None, j.catalog)):
+        upd.update(tree=j.nodes, trees=remember_tree(s, j.catalog, j.nodes), catalog=j.catalog)
+    if upd:
+        save_settings(upd)
+    META["note"] = (browse_report(j.catalog, j.nodes) if j.nodes is not None else "") + f" (refreshed in {time.time() - j.t0:.0f} s)"
+    push_panel()
 
 
 def browse_report(cat, nodes, sch=""):
@@ -2041,14 +2196,16 @@ def cmd_panel_state(p, pv):
             items["warehouse"] = {"options": []}
             items["result"] = {"text": f"Couldn't list the warehouses of {prof}: {str(e).splitlines()[0][:200]}. "
                                        f"Sign in with: databricks auth login --profile {prof}"}
-    tree = s.get("tree")
-    if s.get("catalog") and not tree and s.get("host"):
-        try:
-            tree = list_spatial(s["catalog"])
-            save_settings({"tree": tree})
-        except Exception as e:
-            items["result"] = {"text": f"Couldn't list {s['catalog']}: {e}. Connect again."}
-    if tree:
+    tree = s.get("tree") or (cached_tree(s, s["catalog"]) if s.get("catalog") else None)
+    if s.get("catalog") and tree is None and s.get("host") and CONN.get("profile"):
+        start_meta(s["catalog"], want_catalogs=False)      # never block the panel on the ~20 s scan
+    if meta_running():
+        j = META["job"]
+        items["selected"] = {"text": (f"Choose a table in the tree. Refreshing it… {time.time() - j.t0:.0f} s" if tree
+                                      else f"Finding spatial tables in {j.catalog}… {time.time() - j.t0:.0f} s")}
+    elif META.get("note"):
+        items["result"] = {"text": META["note"]}
+    if tree is not None:
         items["tables"] = {"nodes": tree}
     if s.get("catalog"):
         values["catalog"] = s["catalog"]
@@ -2106,11 +2263,15 @@ def cmd_mode(p, pv):
 
 
 def cmd_connect(p, pv):
+    """Sign in, check Genie and list the warehouses in parallel, then show the cached catalog tree at once. The slow
+    listing (catalogs + the spatial-table scan, ~25 s on a big metastore) runs in the background unless "wait": true."""
+    from concurrent.futures import ThreadPoolExecutor
     conn_form = pv.get("conn") or {}         # 0.4 panels and scripts
     profile = (p.get("profile") or pv.get("profile") or conn_form.get("profile") or "").strip()
     wh = (p.get("warehouse_id") or p.get("warehouse") or pv.get("warehouse") or conn_form.get("warehouse_id") or "").strip()
     if not profile or not wh:
         raise RuntimeError("Choose a CLI profile and a SQL warehouse.")
+    wait = bool(p.get("wait"))
     t0 = time.time()
     try:
         warm_up_warehouse(profile, wh)
@@ -2118,42 +2279,91 @@ def cmd_connect(p, pv):
         raise
     except Exception:
         pass                                  # can't read the warehouse: the SQL connection says what's wrong
-    progress("Connecting…")
-    conn, host = connect(profile, wh)
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT current_user(), current_catalog()")
-        user, cat = cur.fetchone()
-        cur.execute("SHOW CATALOGS")
-        catalogs = sorted(r[0] for r in cur.fetchall() if r[0] not in ("system", "__databricks_internal", "samples"))[:1000]
-    finally:
-        conn.close()
-    CONN.update(profile=profile, warehouse_id=wh)
+    progress("Signing in…")
+    with ThreadPoolExecutor(max_workers=3) as ex:   # none of these call RustGIS, so they can run beside the sign-in
+        f_genie = ex.submit(genie_access, {"profile": profile})
+        f_g1 = ex.submit(genie_one_access, profile)
+        f_wh = ex.submit(list_warehouses, profile)
+        conn, host = connect(profile, wh)
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT current_user(), current_catalog()")
+            user, cat = cur.fetchone()
+        finally:
+            conn.close()
+        progress("Checking Genie…")
+        g_ok, g_why = f_genie.result()
+        g1_ok = g_ok and f_g1.result()
+        try:
+            whs = f_wh.result()
+        except Exception:
+            whs = None
+    rt = is_real_time(whs, wh)
+    CONN.update(profile=profile, warehouse_id=wh, rt=rt)
     SCHEMA.clear()
-    default_cat = cat if cat in catalogs else (catalogs[0] if catalogs else None)
-    save_settings({"profile": profile, "warehouse_id": wh, "host": host, "user": user, "catalogs": catalogs,
-                   "catalog": default_cat, "tree": None})
-    s = {"profile": profile, "warehouse_id": wh, "host": host, "user": user}
-    g_ok, g_why = genie_access(s)
-    s["genie_ok"] = g_ok
-    s["genie1_ok"] = g1_ok = g_ok and genie_one_access(profile)
-    nodes = list_spatial(default_cat) if default_cat else []
-    save_settings({"tree": nodes, "genie_ok": g_ok, "genie1_ok": g1_ok})
-    report = (f"Connected as {user} in {time.time() - t0:.0f} s. {len(catalogs)} catalogs. "
-              + (browse_report(default_cat, nodes) if default_cat else "")
+    TIMES.clear()
+    old = settings()
+    same_ws = old.get("host") == host
+    catalogs = (old.get("catalogs") or []) if same_ws else []
+    default_cat = old.get("catalog") if same_ws and old.get("catalog") in catalogs else cat
+    s = {"profile": profile, "warehouse_id": wh, "host": host, "user": user, "genie_ok": g_ok, "genie1_ok": g1_ok,
+         "trees": old.get("trees") if same_ws else None}
+    nodes = cached_tree(s, default_cat) if default_cat else None
+    if wait or not catalogs:
+        if wait:
+            progress("Reading the catalogs…")
+            c2, _ = connect(profile, wh)
+            try:
+                cur = c2.cursor()
+                cur.execute("SHOW CATALOGS")
+                catalogs = sorted(r[0] for r in cur.fetchall() if r[0] not in ("system", "__databricks_internal", "samples"))[:1000]
+            finally:
+                c2.close()
+            if default_cat not in catalogs:
+                default_cat = cat if cat in catalogs else (catalogs[0] if catalogs else None)
+        catalogs = catalogs or ([default_cat] if default_cat else [])
+    if wait and default_cat:
+        progress(f"Finding spatial tables in {default_cat}…")
+        nodes = list_spatial(default_cat, quiet=True)
+    upd = {"profile": profile, "warehouse_id": wh, "host": host, "user": user, "catalogs": catalogs, "catalog": default_cat,
+           "tree": nodes, "genie_ok": g_ok, "genie1_ok": g1_ok, "rt": rt}
+    if whs is not None:
+        upd["warehouses"] = {"profile": profile, "list": whs}
+    if wait and nodes is not None:
+        upd["trees"] = remember_tree(s, default_cat, nodes)
+    save_settings(upd)
+    META["note"] = None
+    if not wait:
+        start_meta(default_cat, want_catalogs=True)
+    secs = time.time() - t0
+    if nodes is not None:
+        tables = browse_report(default_cat, nodes)
+        if not wait:
+            tables = tables.replace(" Pick one", " (from your last visit; refreshing in the background). Pick one")
+    elif default_cat:
+        tables = f"Finding the spatial tables in {default_cat} in the background (the first time takes a while; next time it's instant)."
+    else:
+        tables = ""
+    report = (f"Connected as {user} in {secs:.0f} s"
+              + (" to a Lakehouse Real-Time warehouse" if rt else "") + ". "
+              + (f"{len(catalogs)} catalogs. " if wait or len(catalogs) > 1 else "") + tables
               + ((" Genie: available" + (", with Genie One." if g1_ok else " (Genie One isn't).")) if g_ok
                  else " Genie: not available for this account (Genie options are greyed out)."))
     values = {"profile": profile, "warehouse": wh}
     if default_cat:
         values["catalog"] = default_cat
     items = {"status": {"text": status_text(s)}, "catalog": {"options": [{"id": c, "label": c} for c in catalogs]},
-             "tables": {"nodes": nodes}, "selected": {"text": "Choose a table in the tree."}, "profile": {"options": profile_options()}}
-    try:
-        items["warehouse"] = {"options": warehouse_options(warehouses_for(profile, settings(), refresh=True))}
-    except Exception:
-        pass
+             "tables": {"nodes": nodes or []},
+             "selected": {"text": "Choose a table in the tree." if nodes else f"Finding spatial tables in {default_cat}…"},
+             "profile": {"options": profile_options()}}
+    if whs is not None:
+        items["warehouse"] = {"options": warehouse_options(whs)}
     items = merge({k: v for k, v in visibility(pv.get("section") or "tables", pv.get("mode") or "dynamic", s).items() if k in GENIE_ITEMS}, items)
     return answer(report, items, values)
+
+
+def is_real_time(whs, wid):
+    return any(w.get("id") == wid and w.get("type") == "REALTIME" for w in whs or [])
 
 
 def cmd_browse(p, pv):
@@ -2161,8 +2371,18 @@ def cmd_browse(p, pv):
     sch = (p.get("schema") or "").strip()
     if not cat:
         raise RuntimeError("Choose a catalog.")
+    st = settings()
+    cached = None if sch else cached_tree(st, cat)
+    if QUIET[0] and not sch:                 # a panel click: the cached tree now, the fresh one in the background
+        save_settings({"catalog": cat, "tree": cached})
+        start_meta(cat, want_catalogs=False)
+        if cached is not None:
+            return answer(browse_report(cat, cached) + " Refreshing in the background…",
+                          {"tables": {"nodes": cached}, "selected": {"text": "Choose a table in the tree."}}, {"catalog": cat})
+        return answer(f"Finding the spatial tables in {cat}… (the first time takes a while; next time it's instant)",
+                      {"tables": {"nodes": []}, "selected": {"text": f"Finding spatial tables in {cat}…"}}, {"catalog": cat})
     nodes = list_spatial(cat, sch)
-    save_settings({"catalog": cat, **({} if sch else {"tree": nodes})})
+    save_settings({"catalog": cat, **({} if sch else {"tree": nodes, "trees": remember_tree(st, cat, nodes)})})
     out = answer(browse_report(cat, nodes, sch), {"tables": {"nodes": nodes}, "selected": {"text": "Choose a table in the tree."}},
                  {"catalog": cat})
     out["tables"] = [c["id"] for b in nodes for c in b["children"]]
@@ -2290,6 +2510,53 @@ def cmd_sql_layer(p, pv):
     return answer(report)
 
 
+TILE_LIMIT = 1_000_000      # rows fetched once to cut a vector-tile pyramid
+
+
+def build_tiles(source_sql, geom_col, name, limit, label, minzoom=None, maxzoom=None, path=None):
+    """Main thread: one query, then an MBTiles pyramid cut locally (tiles.py), added with map.addTiles."""
+    import tiles
+    t0 = time.time()
+    progress("Querying Databricks for the tiles…")
+    fc, trunc, host, cols = fetch(source_sql, geom_col, limit, None, wkb=True)
+    if not fc["features"]:
+        raise RuntimeError("The query returned no geometry to tile.")
+    t1 = time.time()
+    layer = re.sub(r"[^\w]+", "_", name).strip("_")[:60] or "databricks"
+    path = path or os.path.join(LAYERS_DIR, re.sub(r"[^\w\-]+", "_", label)[:60] + f"-{uuid.uuid4().hex[:6]}.mbtiles")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    info = tiles.write_mbtiles(path, fc["features"], layer, minzoom, maxzoom, name=name,
+                               progress=lambda z, a, b: progress(f"Cutting vector tiles: zoom {z} ({a}–{b})…"))
+    call("map.addTiles", {"url": path, "kind": "mbtiles", "name": name, "overlay": True, "top": True,
+                          "bounds": info["bounds"], "minZoom": info["minzoom"]})
+    register(name, {"kind": "tiles", "source": source_sql, "geom": geom_col, "limit": limit, "path": path, "label": label,
+                    "minzoom": info["minzoom"], "maxzoom": info["maxzoom"], "host": host or settings().get("host"),
+                    "profile": CONN.get("profile"), "warehouse_id": CONN.get("warehouse_id")})
+    zoom_to(name, info["bounds"])
+    mb = os.path.getsize(path) / 1e6
+    return (f"Added '{name}' as vector tiles: {info['features']:,} features"
+            + (" (row limit reached)" if trunc else "")
+            + f", {info['tiles']:,} tiles at zooms {info['minzoom']}–{info['maxzoom']}, {mb:.1f} MB "
+            f"(query {t1 - t0:.1f} s, tiling {time.time() - t1:.1f} s). Drawn by RustGIS at every zoom, no re-query."), info
+
+
+def cmd_add_tiles(p, pv):
+    sql_text = p.get("sql") or (pv.get("sqlform") or {}).get("sql") if (p.get("sql") or pv.get("section") == "sql") else None
+    if sql_text:
+        source, label = f"({clean_sql(sql_text)}\n)", (pick(p, pv, "name", "sqlform") or "Databricks SQL")
+    else:
+        t = _table(p, pv)
+        source, label = quote_table(t), t
+    base = (_name(p, pv) if not sql_text else None) or (label.split(".")[-1] if not sql_text else label) + " (tiles)"
+    name = unique_name(base[:120])
+    limit = int(p.get("limit") or TILE_LIMIT)
+    report, info = build_tiles(source, _geom(p, pv), name, min(limit, 5_000_000), label, p.get("minzoom"), p.get("maxzoom"))
+    out = answer(report)
+    out.update(layer=name, tiles=info["tiles"], features=info["features"], minzoom=info["minzoom"], maxzoom=info["maxzoom"],
+               path=info["path"])
+    return out
+
+
 # ---------------------------------------------------------------------------- Genie commands
 def genie_running():
     j = GENIE["job"]
@@ -2370,7 +2637,11 @@ def finish_genie(job):
     GENIE["text"] = "\n\n".join(x for x in parts if x)
     GENIE["follow"] = g["follow"]
     save_settings({"genie_follow": g["follow"]})
-    return note or "Genie answered."
+    if note:
+        return note
+    reply = re.sub(r"\s+", " ", re.sub(r"[*_`#>]", "", g.get("text") or "")).strip()
+    return ("Genie replied without a query, so there's nothing to map: " + (reply[:220] + ("…" if len(reply) > 220 else ""))
+            if reply else "Genie answered without a query, so there's nothing to map.")
 
 
 def push_panel():
@@ -2542,7 +2813,7 @@ def cmd_genie_new(p, pv):
                   {"genie-answer": {"text": "—"}, "followups": {"options": []}, "genie-cancel": {"enabled": False}})
 
 
-COMMANDS = {"connect": cmd_connect, "browse": cmd_browse, "add-table": cmd_add_table, "add-in-box": cmd_add_in_box,
+COMMANDS = {"connect": cmd_connect, "browse": cmd_browse, "add-table": cmd_add_table, "add-in-box": cmd_add_in_box, "add-tiles": cmd_add_tiles,
             "sql-layer": cmd_sql_layer, "select-table": cmd_select_table, "panel-state": cmd_panel_state,
             "section": cmd_section, "mode": cmd_mode, "refresh-live": cmd_refresh_live, "stop-live": cmd_stop_live,
             "ask-genie": cmd_ask_genie, "genie-follow": cmd_genie_follow, "genie-new": cmd_genie_new,
@@ -2609,7 +2880,7 @@ def main():
             except Exception:
                 pass
         try:
-            if view_changed_at and LIVE and time.time() - view_changed_at >= DEBOUNCE_S:
+            if view_changed_at and LIVE and time.time() - view_changed_at >= debounce_s():
                 view_changed_at = None
                 schedule_refresh()
             if WORKER is not None:
@@ -2619,6 +2890,7 @@ def main():
         except Exception as e:
             notify(f"Dynamic refresh failed: {e}", error=True)
         try:
+            meta_tick()
             genie_tick()
             explain_tick()
         except SystemExit:
