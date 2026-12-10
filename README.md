@@ -7,6 +7,9 @@ open-source RustGIS desktop to a **Databricks SQL warehouse**:
 - **Query:** turn any `SELECT` into a layer.
 - **Ask Genie:** plain-English questions, when your account has [Genie](https://docs.databricks.com/genie/). Genie writes
   and runs the SQL; the plugin maps the result and shows Genie's insight, recommendations and follow-up ideas.
+- **Vector tiles (new in 0.6):** big line and polygon tables as an MBTiles pyramid cut from one query, drawn at every zoom.
+- **Edit in Lakebase (new in 0.6):** open a Lakebase Postgres (PostGIS) table, edit it in RustGIS, write the edits back.
+- **The RustGIS assistant (new in 0.6):** a bundled skill teaches RustGIS's AI Assistant to drive all of this.
 
 `GEOMETRY` / `GEOGRAPHY`, H3 and Databricks spatial SQL all run on the warehouse.
 
@@ -129,6 +132,24 @@ Genie controls are greyed out, with a tooltip and a note saying Genie is needed,
 
 RustGIS keeps the panel's state, and the plugin remembers your connection, catalogs and table tree between sessions.
 
+### New in 0.6
+
+| Feature | What it does |
+|---|---|
+| **Connect in ~3 s** | Genie checks and the warehouse list run beside the sign-in; the catalog list and the spatial-table scan (~25 s on a big metastore) run in the background, and each catalog's tree is cached, so the next Connect shows it at once. `"wait": true` keeps the old all-at-once behaviour for scripts. |
+| **Lakehouse Real-Time** | Real-Time warehouses (Beta) are labelled in the list and used through the connector's kernel. Dynamic layers follow the map more closely there (0.1 s debounce, 10% padding). SQL with a function Real-Time can't run is refused with a clear message, and Genie's spaces are told to avoid those functions. On a slow warehouse, a one-time tip points to a Real-Time one if the workspace has it. |
+| **Vector tiles** | **Add as vector tiles** (`add-tiles`) runs one query, then cuts an MVT pyramid into an MBTiles file (Web Mercator, clipped per tile, snapped to the 4096 grid; points thinned with a `point_count`; overview tiles keep only low-cardinality attributes and the largest features within a ~250 KB budget). RustGIS draws it natively at every zoom, with no re-query and no web address. 127,079 road segments: 4.5 s query + 14 s tiling, 1,080 tiles at zooms 9–16. The Mapbase *laketiler* idea, on the desktop. |
+| **Slim refresh** | While panning, a dynamic layer fetches only its geometry, key, label and measure columns. Select a feature and its full row comes from Databricks into **Selected feature**. |
+| **Areas already loaded** | The last 8 views of each dynamic layer are kept for 5 minutes; panning back draws them without a query. |
+| **Filters** | A SQL condition in Options (`filter`), run in the warehouse, for dynamic, snapshot and tile layers. One condition only: statements, comments and sub-queries are refused. |
+| **Time slider** | A DATE / TIMESTAMP column in Options (`time`, or `auto`) puts the layer on RustGIS's time slider. Dates are written as GeoPackage `DATE` / `DATETIME`. |
+| **Density legend** | H3 density classes are round numbers (1, 2, 5, 10, 20…), and the panel spells out the legend. |
+| **Save a Genie answer as a view** | `save-genie-view` saves Genie's last query as a Unity Catalog view (with the question as its comment): governed, shareable, and a layer source like any table. |
+| **Projects that travel** | When a saved project opens, its Databricks layers are adopted from the project file itself (each GeoPackage carries its source), so a colleague's copy reconnects and refreshes under their own sign-in. Layer names are now per project. **Share Databricks sources** / **Open shared sources** do the same through a small JSON file (no credentials). |
+| **Edit in Lakebase** | `lakebase-connect` lists a Lakebase project's PostGIS tables; `lakebase-add` adds one as an editable layer (and keeps a snapshot); after you edit and save in RustGIS, `lakebase-save` writes INSERT / UPDATE / DELETE by primary key in one transaction and reloads the layer (`"preview": true` only counts). Signs in with a 1-hour Databricks credential. RustGIS doesn't let plugins open databases, so the plugin does it with `psycopg`. |
+| **Assistant skill** | `skills/databricks-map/SKILL.md` ships in the package: RustGIS's AI Assistant knows it as `databricks-sql:databricks-map`. |
+| **Panel** | Last result sits under the connection line; Cancel buttons say what they cancel and show only while something runs; a follow-up runs from **Ask this follow-up**, not on selection; the tree shows table and geometry column only. |
+
 ### Explain this Map
 
 On the **Explain** tab, choose a model and what to ask for (or type your own question) and click **Explain this map**. The plugin exports the map as a picture and sends it, with each visible layer's name, fields and styling, to an image-capable model in your Databricks workspace. It needs no API key, since your CLI profile signs in. It runs in the background with Cancel.
@@ -154,6 +175,14 @@ agents can use them). Explicit parameters win over the panel's values:
 | `plugin:databricks-sql/genie-follow`, `genie-cancel`, `genie-new` | `{"followup": "f0"}`, `{}`, `{}` |
 | `plugin:databricks-sql/add-in-box` | `{"table": "…", "bbox": [west, south, east, north]}` |
 | `plugin:databricks-sql/sql-layer` | `{"sql": "SELECT …", "name"?: "…", "geometry"?: "…", "limit"?: 50000}` |
+| `plugin:databricks-sql/add-tiles` | `{"table"?: "…", "sql"?: "SELECT …", "name"?: "…", "filter"?: "…", "limit"?: 1000000, "minzoom"?: n, "maxzoom"?: n}` |
+| `plugin:databricks-sql/save-genie-view` | `{"view"?: "catalog.schema.view_name", "replace"?: false}` |
+| `plugin:databricks-sql/share-sources`, `open-shared` | `{"path"?: "file.json"}`, `{"path": "file.json"}` |
+| `plugin:databricks-sql/lakebase-connect` | `{"project": "…", "branch"?: "production", "database"?: "databricks_postgres"}` |
+| `plugin:databricks-sql/lakebase-add` | `{"table": "schema.table", "project"?: "…", "branch"?: "…", "where"?: "…", "name"?: "…"}` |
+| `plugin:databricks-sql/lakebase-save` | `{"layer"?: "…", "preview"?: false}` |
+
+`add-table` also takes `"filter"` (a SQL condition) and `"time"` (a date column, or `"auto"`).
 
 **Geometry handling:**
 - Geometry is returned as GeoJSON in WGS 84.
@@ -221,8 +250,8 @@ rustgis-cli render stores.rgis stores.png --tiles 'https://tile.openstreetmap.or
 
 The plugin styles each layer by its main measure itself (here `n`, with quantile breaks). Don't add a
 `layer.symbology` quantile step: its layers are stream GeoPackages, and RustGIS can't class those before they're drawn.
-Layer names are unique across every project the plugin has seen, so a name you've used before comes back as "Name 2".
-Read the actual name from each command's `report` before you script more steps against it.
+Layer names are unique within the open map: a name already on it comes back as "Name 2". Each command's `report`
+gives the actual name to use in later steps.
 
 **SQL tips:**
 - `GROUP BY` can't take a `GEOMETRY` column. Aggregate first, then build the geometry in an outer query, as above.
@@ -275,7 +304,8 @@ Real-Time needs the connector's `kernel` extra (0.5.1); without it, Connect fail
   GeoJSON FeatureCollection through `host.addLayer`.
 - **Settings:** the profile and warehouse are kept with `host.setSettings`.
 - **The panel:** declared in `plugin.json`. Its forms, dropdown and tree are filled by the plugin's answers (`panel-state` when it opens, `connect`, `browse`).
-- **Files:** `plugin.json` (manifest and panel), `main.py` (the plugin), `requirements.txt`.
+- **Files:** `plugin.json` (manifest and panel), `main.py` (the plugin), `tiles.py` (vector tiles), `lakebase.py`
+  (Lakebase editing), `skills/` (the assistant skill), `requirements.txt`.
 
 ## Limits and roadmap
 
@@ -283,11 +313,12 @@ Real-Time needs the connector's `kernel` extra (0.5.1); without it, Connect fail
   bigger tables.
 - **Only the current view** estimates the view's extent from the map's centre and scale. For an exact area, use **Add table inside a box**.
 - **Genie:** it needs a SQL warehouse your account can use, plus permission to create Genie spaces, or a space ID you paste.
-- **Sharing with colleagues:** a packaged project carries each layer's last snapshot, but a colleague's RustGIS can't re-query it, because RustGIS has no place for a plugin to store a layer's source inside the project yet.
+- **Sharing with colleagues:** a saved project's layers reconnect from the project file (0.6). Vector-tile layers aren't adopted that way yet; share them with **Share Databricks sources**.
+- **Lakebase editing:** the table needs a one-column primary key; save your edits in RustGIS before **Save Edits to Lakebase**. Lakebase sign-ins last about an hour.
 - **Not built, on purpose:**
   - *One layer per geometry type:* RustGIS draws mixed points, lines and polygons in one layer.
   - *Genie's charts:* RustGIS panels have no chart widget.
-- **Planned:** writing edits back to Lakebase / PostGIS.
+- **Planned:** density normalised by a column (rates, not counts), and a Lakebase layer that follows the map.
 
 ## Contributing
 

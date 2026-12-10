@@ -6,7 +6,7 @@ import sys
 import zipfile
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-FILES = ["plugin.json", "main.py", "tiles.py", "requirements.txt", "README.md", "CHANGELOG.md", "LICENSE"]
+FILES = ["plugin.json", "main.py", "tiles.py", "lakebase.py", "requirements.txt", "README.md", "CHANGELOG.md", "LICENSE"]
 
 
 def main():

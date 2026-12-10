@@ -32,7 +32,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 PLUGIN_ID = "databricks-sql"
 MAX_ROWS = 200_000
 DEFAULT_LIMIT = 10_000     # per view for dynamic layers: a screenful, fast to fetch
@@ -378,6 +378,45 @@ def execute(cur, sql_text, params=None):
     cur.execute(sql_text, params or None)
 
 
+def sql_skeleton(text, comment=" "):
+    """The SQL with every string literal ('…' and "…", with \\ escapes), backtick identifier and comment blanked,
+    so checks for ';', keywords and functions see only code. Raises on an unterminated quote or comment."""
+    out, i, n = [], 0, len(text or "")
+    t = text or ""
+    while i < n:
+        c = t[i]
+        if c in "'\"`":
+            j = i + 1
+            while j < n:
+                if t[j] == "\\" and c != "`":
+                    j += 2
+                    continue
+                if t[j] == c:
+                    if j + 1 < n and t[j + 1] == c:     # doubled quote inside
+                        j += 2
+                        continue
+                    break
+                j += 1
+            if j >= n:
+                raise RuntimeError("The SQL has an unterminated quote.")
+            out.append(" '' " if c != "`" else " _ident_ ")
+            i = j + 1
+        elif t.startswith("--", i):
+            j = t.find("\n", i)
+            out.append(comment)
+            i = n if j < 0 else j
+        elif t.startswith("/*", i):
+            j = t.find("*/", i + 2)
+            if j < 0:
+                raise RuntimeError("The SQL has an unterminated comment.")
+            out.append(comment)
+            i = j + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def clean_sql(text):
     """A user's or Genie's query, ready to wrap as a sub-select: trimmed, trailing semicolons dropped. Only one
     SELECT (or WITH … SELECT) statement is accepted."""
@@ -387,8 +426,7 @@ def clean_sql(text):
     body = re.sub(r"^(\s*(--[^\n]*\n|/\*.*?\*/))*", "", text, flags=re.S).lstrip()
     if not re.match(r"(?is)^(select|with)\b", body):
         raise RuntimeError("Only a SELECT (or WITH … SELECT) query can be a layer.")
-    bare = re.sub(r"'(?:[^'\\]|\\.|'')*'", "''", text)          # strings out first, then comments
-    bare = re.sub(r"--[^\n]*|/\*.*?\*/", " ", bare, flags=re.S)
+    bare = sql_skeleton(text)                    # strings, identifiers and comments out, quote-aware
     if ";" in bare:
         raise RuntimeError("Only one SQL statement can be a layer: remove the extra ';'.")
     if CONN.get("rt"):
@@ -532,6 +570,8 @@ def to_features(names, rows, wkb):
                 continue
             if isinstance(val, decimal.Decimal):
                 val = float(val)
+            elif hasattr(val, "isoformat"):
+                val = val.isoformat()          # dates and timestamps as ISO 8601, as GeoPackage DATE / DATETIME expect
             elif val is not None and not isinstance(val, (str, int, float, bool)):
                 val = str(val)
             if isinstance(val, float) and not math.isfinite(val):
@@ -544,12 +584,12 @@ def to_features(names, rows, wkb):
     return {"type": "FeatureCollection", "features": feats}
 
 
-def fetch(source_sql, geom_col, limit, bbox=None, wkb=False, holder=None):
+def fetch(source_sql, geom_col, limit, bbox=None, wkb=False, holder=None, columns=None):
     """Rows (optionally inside a lon/lat box). Returns (FeatureCollection, truncated, host, cols);
-    with wkb=True features carry WKB in "wkb"."""
+    with wkb=True features carry WKB in "wkb". `columns`: only these non-geometry columns (a slim refresh)."""
     def build(pl):
         cols, gcol, e, _, _ = pl
-        others = ", ".join(q(c) for c, t in cols if c != gcol and not is_geo(t))
+        others = ", ".join(q(c) for c, t in cols if c != gcol and not is_geo(t) and (columns is None or c in columns))
         sel = (others + ", " if others else "") + (f"ST_ASWKB({e}) AS __geojson" if wkb else f"ST_ASGEOJSON({e}) AS __geojson")
         where, params = box_filter(pl, bbox)
         return f"SELECT {sel} FROM {source_sql} AS src{where} LIMIT {int(limit)}", params  # nosec B608 - identifiers only, backtick-quoted by q(); values are bound as parameters
@@ -587,7 +627,7 @@ def fetch_h3(source_sql, geom_col, bbox, res, holder=None):
     return fc, sum(int(f["properties"]["count"] or 0) for f in fc["features"]), len(rows) >= H3_MAX_CELLS
 
 
-def load(source_sql, geom_col, name, limit, bbox=None, label=None, zoom=True):
+def load(source_sql, geom_col, name, limit, bbox=None, label=None, zoom=True, time_want=None):
     """Load once: the rows (optionally inside a box) as a layer read from a GeoPackage in the cache, registered with
     its Databricks source, so it can be refreshed in place (styling kept) and found again when the project reopens.
     A source without geometry comes in as a standalone table. Returns (report, cols, name)."""
@@ -597,27 +637,31 @@ def load(source_sql, geom_col, name, limit, bbox=None, label=None, zoom=True):
         fc, trunc, host, cols = fetch(source_sql, geom_col, limit, bbox, wkb=True)
     except NoGeometry:
         return add_table(source_sql, name, limit, t0)
-    return place(name, source_sql, geom_col, fc, cols, trunc, limit, bbox, label, zoom, host, t0)
+    return place(name, source_sql, geom_col, fc, cols, trunc, limit, bbox, label, zoom, host, t0, time_want=time_want)
 
 
-def place(name, source_sql, geom_col, fc, cols, trunc, limit, bbox=None, label=None, zoom=True, host=None, t0=None):
-    """Main thread: write fetched rows to a registered GeoPackage, add it, style it by its measure, zoom to it."""
+def place(name, source_sql, geom_col, fc, cols, trunc, limit, bbox=None, label=None, zoom=True, host=None, t0=None,
+          time_want=None):
+    """Main thread: write fetched rows to a registered GeoPackage, add it, style it by its measure, zoom to it.
+    With a time column the layer is loaded into memory (RustGIS binds the time slider only to features it holds)."""
     t0 = t0 or time.time()
+    tcol = time_column(cols, time_want)
     name = unique_name(name, source_sql, "fixed")
     path = reuse_path(name, source_sql, "fixed", label or name)
     types = gpkg_types(cols)
     b = fc_bounds(fc)
     spec = {"kind": "fixed", "source": source_sql, "geom": geom_col, "limit": limit, "bbox": bbox, "path": path,
             "types": types, "label": label or name, "host": host or (settings().get("host")), "profile": CONN.get("profile"),
-            "warehouse_id": CONN.get("warehouse_id")}
+            "warehouse_id": CONN.get("warehouse_id"), "time": tcol, "memory": bool(tcol)}
     _write(path, fc, types_hint=types, bounds=b, meta=spec)
-    call("layer.addData", {"path": path, "name": name, "stream": True})
+    call("layer.addData", {"path": path, "name": name, "stream": not tcol})
     spec["measure"] = measure = style_by_measure(name, cols, fc)
     register(name, spec)
+    note = bind_time(name, tcol)
     if zoom:
         zoom_to(name, b)
     return (f"Added '{name}': {len(fc['features']):,} features in {time.time() - t0:.1f} s"
-            + (" (row limit reached)." if trunc else ".") + (f" Styled by {measure}." if measure else "")), cols, name
+            + (" (row limit reached)." if trunc else ".") + (f" Styled by {measure}." if measure else "") + note), cols, name
 
 
 def fetch_rows(source_sql, limit):
@@ -760,17 +804,14 @@ def same_source(entry, source, kind):
 
 
 def unique_name(base, source=None, kind=None):
-    """RustGIS renames a clash 'Name (2)'; choosing the name ourselves keeps the registry in step. Names saved by
-    other projects count too, so a registered name always means one source and one file. The exception: a name
-    registered for the very same source (a script run again) is reused, with its file (see reuse_path)."""
+    """A free layer name in the open map ('Name 2', 'Name 3'… on a clash), chosen here so the registry stays in step
+    with RustGIS. Names are per project: a saved project's layers are adopted again from its own file when it opens
+    (adopt_project_layers), so another project using the same name can't take its source away."""
     try:
         have = {l.get("name") for l in call("host.layers") or []}
+        have |= {t.get("name") for t in (call("info.project") or {}).get("tileLayers") or [] if isinstance(t, dict)}
     except Exception:
         have = set()
-    reg = registry()
-    if base not in have and same_source(reg.get(base), source, kind):
-        return base
-    have |= {k for k, v in reg.items() if os.path.exists(v.get("path") or "")}   # names in other projects too
     if base not in have:
         return base
     n = 2
@@ -900,6 +941,24 @@ class LiveWorker:
                 self.running = None
 
 
+KEY_COL = re.compile(r"(^|_)(id|key|uuid|pk|fid|objectid|code)$", re.I)
+LABEL_COL = re.compile(r"(^|_)(name|label|title)$", re.I)
+
+
+def slim_columns(cols, geom):
+    """While panning, a dynamic layer needs only its geometry, a key (to fetch the full row on click), a label and
+    the measure it's styled by. None (= every column) when no key column is found, or the table is narrow anyway."""
+    plain = [(c, t) for c, t in cols if c != geom and not is_geo(t)]
+    if len(plain) <= 4:
+        return None
+    key = next((c for c, _ in plain if KEY_COL.search(c)), None)
+    if not key:
+        return None
+    label = next((c for c, t in plain if LABEL_COL.search(c) and not is_num(t)), None)
+    measure = pick_measure(plain)
+    return [c for c in dict.fromkeys([key, label, measure]) if c]
+
+
 def view_query(job, holder=None):
     """Points for the box, or H3 cells when there are more rows than the limit. Returns {kind, fc, truncated, count}."""
     src, geom, limit, box, res = job["source"], job["geom"], job["limit"], job["box"], job["res"]
@@ -907,7 +966,7 @@ def view_query(job, holder=None):
         fc, total, capped = fetch_h3(src, geom, box, res, holder)
         if total > limit:
             return {"kind": "h3", "fc": fc, "truncated": False, "count": total, "capped": capped}
-    fc, trunc, _, _ = fetch(src, geom, limit, box, wkb=True, holder=holder)
+    fc, trunc, _, _ = fetch(src, geom, limit, box, wkb=True, holder=holder, columns=job.get("cols"))
     if trunc and job["h3"]:
         fc, total, capped = fetch_h3(src, geom, box, res, holder)
         return {"kind": "h3", "fc": fc, "truncated": False, "count": total, "capped": capped}
@@ -934,8 +993,10 @@ def gpkg_types(cols):
             continue
         u = str(t).upper()
         k = f"{c}_" if c in RESERVED else c
-        out[k] = ("INTEGER" if u.split("(")[0] in ("INT", "BIGINT", "SMALLINT", "TINYINT", "LONG", "BOOLEAN")
-                  else "REAL" if is_num(t) else "TEXT")
+        base = u.split("(")[0].strip()
+        out[k] = ("INTEGER" if base in ("INT", "BIGINT", "SMALLINT", "TINYINT", "LONG", "BOOLEAN")
+                  else "REAL" if is_num(t) else "DATE" if base == "DATE"
+                  else "DATETIME" if base.startswith("TIMESTAMP") else "TEXT")   # GeoPackage date types: the time slider reads them
     return out
 
 
@@ -943,19 +1004,29 @@ def _reload(name):
     call("layer.reloadData", {"layer": name})
 
 
+NICE = [n * 10 ** e for e in range(0, 8) for n in (1, 2, 5)]
+
+
 def density_breaks(fc, k=6):
-    """Quantile class bounds of the cells' counts. A layer read in place has no features loaded yet when it is styled,
-    so RustGIS can't class it itself: manual bounds it can."""
+    """Class bounds of the cells' counts on round numbers (1, 2, 5, 10, 20, 50…), so the legend reads at a glance and a
+    colour means the same count wherever you pan at this cell size (styled once per resolution). A layer read in place
+    has no features loaded yet when it is styled, so RustGIS can't class it itself: manual bounds it can."""
     vals = sorted(int(f["properties"].get("count") or 0) for f in fc["features"])
     if not vals:
         return [1]
-    return sorted({vals[min(len(vals) - 1, len(vals) * i // k)] for i in range(1, k)}) or [vals[-1]]
+    top = vals[min(len(vals) - 1, int(len(vals) * 0.95))]
+    ladder = [n for n in NICE if vals[0] <= n < max(top, 2)] or [max(top, 1)]
+    if len(ladder) > k - 1:                          # spread over the range, keeping the first and last
+        step = (len(ladder) - 1) / (k - 2)
+        ladder = sorted({ladder[round(i * step)] for i in range(k - 1)})
+    return ladder
 
 
 def style_density(L, fc, res):
     try:
+        L["dens_breaks"] = breaks = density_breaks(fc)
         call("layer.symbology", {"layer": L["dens"], "type": "graduated", "field": "count", "method": "manual",
-                                 "breaks": density_breaks(fc), "ramp": "Viridis"})
+                                 "breaks": breaks, "ramp": "Viridis"})
         L["dens_res"] = res
     except Exception:
         pass
@@ -1006,8 +1077,11 @@ def draw_view(name, L, r):
 
 def view_note(name, L):
     if L["kind"] == "h3":
-        return (f"{name}: {L['count']:,} rows in view, too many to draw one by one: shown as {L['dens_n']:,} H3 cells "
-                f"(resolution {L['res']}); zoom in for the points")
+        b = L.get("dens_breaks") or []
+        legend = (" Colours, rows per cell: " + ", ".join(f"up to {v:,}" for v in b) + ", more (dark purple → yellow)."
+                  if b else "")
+        return (f"{name}: {L['count']:,} rows in view, over the {L['limit']:,}-row limit, so it shows {L['dens_n']:,} "
+                f"density cells (H3 resolution {L['res']}); zoom in for the points.{legend}")
     return f"{name}: {L['count']:,} in view" + (f" (first {L['limit']:,}; zoom in for all)" if L["truncated"] else "")
 
 
@@ -1027,7 +1101,7 @@ def table_extent(source_sql, geom_col):
     return [float(v) for v in r]
 
 
-def start_live(table, geom, limit, h3=True, name=None, source=None, label=None):
+def start_live(table, geom, limit, h3=True, name=None, source=None, label=None, slim_ok=True, time_want=None):
     """A dynamic layer: its points (and an H3 density companion) follow the map. With nothing in view, the map zooms
     to the table's data first, so the first view shows something."""
     source = source or quote_table(table)
@@ -1049,8 +1123,13 @@ def start_live(table, geom, limit, h3=True, name=None, source=None, label=None):
         raise RuntimeError("Couldn't read the map's extent.")
     t0 = time.time()
     progress("Querying the view…")
+    all_cols = (SCHEMA.get((source, geom)) or (None,))[0] or fetch(source, geom, 1, None, wkb=True)[3]
+    slim = slim_columns(all_cols, geom) if slim_ok else None
+    tcol = time_column(all_cols, time_want)
+    if slim and tcol and tcol not in slim:
+        slim.append(tcol)                    # the time slider needs it in every refresh
     job = {"seq": next(_SEQ), "source": source, "geom": geom, "limit": limit, "box": pad(ext), "h3": h3, "kind": "points",
-           "res": h3_res(pad(ext))}
+           "res": h3_res(pad(ext)), "cols": slim}
     r = view_query(job)
     if not r["count"]:
         bounds = table_extent(source, geom)
@@ -1060,13 +1139,14 @@ def start_live(table, geom, limit, h3=True, name=None, source=None, label=None):
             ext = map_extent() or ext
             job.update(box=pad(ext), res=h3_res(pad(ext)))
             r = view_query(job)
-    cols = (SCHEMA.get((source, geom)) or (None,))[0] or fetch(source, geom, 1, None, wkb=True)[3]
+    cols = [(c, t) for c, t in all_cols if slim is None or c in slim or c == geom or is_geo(t)]
     path = reuse_path(name, source, "dynamic", label)
-    L = {"source": source, "geom": geom, "limit": limit, "path": path, "types": gpkg_types(cols), "h3": h3,
+    L = {"source": source, "geom": geom, "limit": limit, "path": path, "types": gpkg_types(cols), "h3": h3, "slim": slim,
+         "time": tcol,
          "dens": unique_name(name.replace(" (dynamic)", "") + " (density)"), "dens_path": path[:-5] + "-h3.gpkg",
          "dens_added": False, "pts_n": 0, "dens_n": 0, "seq": job["seq"], "applied": job["seq"], "label": label}
     spec = {"kind": "dynamic", "source": source, "geom": geom, "limit": limit, "h3": h3, "path": path,
-            "dens": L["dens"], "dens_path": L["dens_path"], "types": L["types"], "label": label,
+            "dens": L["dens"], "dens_path": L["dens_path"], "types": L["types"], "label": label, "slim": slim,
             "profile": CONN.get("profile"), "warehouse_id": CONN.get("warehouse_id")}
     _write(path, r["fc"] if r["kind"] == "points" else EMPTY, types_hint=L["types"], meta=spec)
     call("layer.addData", {"path": path, "name": name, "stream": True})      # linked (read in place), so it can be reloaded
@@ -1097,11 +1177,51 @@ def schedule_refresh(force=False, only=None):
         if (not force and inside(ext, L["bbox"]) and not L["truncated"]
                 and (L["kind"] != "h3" or res == L["res"])):
             continue                                   # what's loaded already covers the view: nothing to fetch
+        if not force and from_cache(name, L, ext, res):
+            continue                                   # an area seen a moment ago: drawn again without a query
         L["seq"] = next(_SEQ)
         worker().submit(name, {"seq": L["seq"], "source": L["source"], "geom": L["geom"], "limit": L["limit"], "box": box,
-                               "h3": L["h3"], "kind": L["kind"], "res": res})
+                               "h3": L["h3"], "kind": L["kind"], "res": res, "cols": L.get("slim")})
         n += 1
     return n
+
+
+AREA_CACHE_N, AREA_CACHE_S = 8, 300      # per dynamic layer: the last 8 views, for 5 minutes
+AREA_CACHE_ROWS = 60_000                 # and no more than this many rows in all (memory)
+
+
+def remember_area(L, r):
+    if r["kind"] == "points" and r["truncated"]:
+        return                                   # a partial view can't stand in for a later one
+    c = L.setdefault("cache", [])
+    c.insert(0, {"box": r["box"], "kind": r["kind"], "res": r["res"], "fc": r["fc"], "count": r["count"],
+                 "capped": r.get("capped"), "at": time.time()})
+    del c[AREA_CACHE_N:]
+    total = 0
+    for k, e in enumerate(c):
+        total += len(e["fc"]["features"])
+        if total > AREA_CACHE_ROWS:
+            del c[max(k, 1):]
+            break
+
+
+def from_cache(name, L, ext, res):
+    """Draw a dynamic layer from an area it loaded recently when that area holds the whole view (points), or the
+    view at the same H3 resolution (density). True when it did."""
+    now = time.time()
+    L["cache"] = [e for e in L.get("cache") or [] if now - e["at"] < AREA_CACHE_S]
+    for e in L["cache"]:
+        if not inside(ext, e["box"]) or (e["kind"] == "h3" and (e["res"] != res or not L.get("h3"))):
+            continue                                 # (density turned off, e.g. its layer removed: no cached cells)
+        if e["kind"] == "points" and e["count"] > L["limit"]:
+            continue
+        r = {"kind": e["kind"], "fc": e["fc"], "truncated": False, "count": e["count"], "res": e["res"], "box": e["box"]}
+        draw_view(name, L, r)
+        L["seq"] = L["applied"] = next(_SEQ)     # anything still in flight for this layer is now stale
+        L.update(bbox=e["box"], truncated=False, kind=e["kind"], res=e["res"], count=e["count"], secs=0.0)
+        L["cache_hits"] = L.get("cache_hits", 0) + 1
+        return True
+    return False
 
 
 def apply_results():
@@ -1131,6 +1251,7 @@ def apply_results():
             continue
         L.update(bbox=r["box"], truncated=r["truncated"], kind=r["kind"], res=r["res"], count=r["count"], secs=r["secs"],
                  applied=r["seq"])
+        remember_area(L, r)
         if r.get("capped"):
             warn_once(("h3cells", name), f"{name}: H3 density capped at {H3_MAX_CELLS:,} cells; zoom in for the rest.")
         if r["kind"] == "h3" and was[0] != "h3":
@@ -1204,10 +1325,88 @@ def ensure_conn(spec=None):
 REATTACH = {"done": False}
 
 
+QUOTED_TABLE = r"`(?:[^`]|``)+`\.`(?:[^`]|``)+`\.`(?:[^`]|``)+`"
+
+
+def trusted_source(src):
+    """True for the two source forms the plugin itself writes for a table: `c`.`s`.`t`, or that table with a filter
+    that passes the filter check. Anything else (free SQL) from another computer's file isn't run unasked."""
+    src = str(src or "")
+    if re.fullmatch(QUOTED_TABLE, src):
+        return True
+    m = re.fullmatch(r"\(SELECT \* FROM (" + QUOTED_TABLE + r") WHERE (.+)\n\)", src, re.S)
+    if not m:
+        return False
+    try:
+        _filter({"filter": m.group(2)}, {})
+        return True
+    except Exception:
+        return False
+
+
+def gpkg_source(path):
+    """The Databricks source the plugin wrote inside one of its GeoPackages, or None."""
+    import sqlite3
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT value FROM rustgis_databricks WHERE key = 'source'").fetchone()
+        finally:
+            con.close()
+        return json.loads(row[0]) if row else None
+    except Exception:
+        return None
+
+
+def adopt_project_layers():
+    """Register the Databricks layers of the open project from the project file itself: each layer's GeoPackage
+    carries its source. So a project made on another computer (a colleague's packaged project) reconnects too, and
+    a name always points at this project's own file. Returns the adopted names."""
+    try:
+        proj = (call("info.project") or {}).get("path")
+    except Exception:
+        return []
+    if not proj or not os.path.isfile(proj):
+        return []
+    doc = _read_json(proj, {})
+    reg, adopted = registry(), []
+    base = os.path.dirname(os.path.abspath(proj))
+    for mp in doc.get("maps") or []:
+        for lyr in mp.get("layers") or []:
+            name, src = lyr.get("name"), ((lyr.get("dataset") or {}).get("source") or "")
+            if not name or not str(src).lower().endswith(".gpkg"):
+                continue
+            path = os.path.realpath(src if os.path.isabs(src) else os.path.join(base, src))
+            if not os.path.isfile(path) or (reg.get(name) or {}).get("path") == path:
+                continue
+            ours = path.startswith(os.path.realpath(LAYERS_DIR) + os.sep)        # written on this computer by this plugin
+            if not ours and not path.startswith(os.path.realpath(base) + os.sep):
+                continue                                 # only files inside the project's own folder
+            spec = gpkg_source(path)
+            if not spec or spec.get("kind") not in ("dynamic", "fixed"):
+                continue
+            if not ours and not trusted_source(spec.get("source")):
+                REATTACH.setdefault("skipped", {})[name] = ("its source is free SQL from another computer: open it with "
+                                                            "'Open shared sources' and allow_sql to run it")
+                continue
+            spec["path"] = path
+            if spec.get("kind") == "dynamic":
+                spec["dens_path"] = path[:-5] + "-h3.gpkg"
+            register(name, spec)
+            adopted.append(name)
+    if adopted:
+        log(f"Adopted Databricks layers from the project file: {', '.join(adopted)}")
+    return adopted
+
+
 def reattach():
     """Pick up our dynamic layers in the open project (a saved project reopened, or the session started on one), so
     they follow the map again. Returns their names."""
     REATTACH["done"] = True
+    try:
+        adopt_project_layers()
+    except Exception as e:
+        log(f"Couldn't read the project's layers: {e}")
     reg = registry()
     if not reg:
         return []
@@ -1230,7 +1429,7 @@ def reattach():
                       "dens": spec.get("dens") or name + " (density)", "dens_path": spec.get("dens_path") or spec["path"][:-5] + "-h3.gpkg",
                       "dens_added": dens_on, "dens_res": None, "pts_n": 1, "dens_n": 1 if dens_on else 0, "seq": 0, "applied": 0,
                       "bbox": None, "truncated": True, "kind": "points", "res": None, "count": 0, "secs": 0.0,
-                      "label": spec.get("label")}
+                      "label": spec.get("label"), "slim": spec.get("slim")}
         found.append(name)
     if found:
         worker()
@@ -1243,10 +1442,50 @@ def refresh_layer(name, spec):
     """Re-run a Load-once layer's query and rewrite its GeoPackage in place (styling and labels are kept)."""
     fc, trunc, _, cols = fetch(spec["source"], spec.get("geom"), spec.get("limit", DEFAULT_LIMIT), spec.get("bbox"), wkb=True)
     _write(spec["path"], fc, types_hint=spec.get("types"), bounds=fc_bounds(fc), meta=spec)
-    _reload(name)
+    if spec.get("memory"):                       # held in memory (time slider): add it again, bind it again
+        call("layer.remove", {"layer": name})
+        call("layer.addData", {"path": spec["path"], "name": name, "stream": False})
+        bind_time(name, spec.get("time"))
+    else:
+        _reload(name)
     if spec.get("measure"):
         style_by_measure(name, [(spec["measure"], "DOUBLE")], fc)
     return len(fc["features"]), trunc
+
+
+FEATURE = {"text": None}
+
+
+def show_selected():
+    """Main thread, on a selection event: the full Databricks rows of the features selected in slim dynamic layers
+    (they carry only a key, a label and a measure), shown in the panel's 'Selected feature'."""
+    parts = []
+    for name, L in list(LIVE.items()):
+        if not L.get("slim"):
+            continue
+        key = L["slim"][0]
+        try:
+            fc = call("host.features", {"layer": name, "selected": True, "limit": 5}) or {}
+        except Exception:
+            continue
+        keys = [f.get("properties", {}).get(key) for f in fc.get("features") or []]
+        keys = [k for k in keys if k is not None][:5]
+        if not keys:
+            continue
+        conn, _ = current()
+        cur = conn.cursor()
+        marks = ", ".join(f":k{i}" for i in range(len(keys)))
+        cols, _, _, _, _ = plan(cur, L["source"], L["geom"])
+        sel = ", ".join(q(c) for c, t in cols if not is_geo(t))
+        execute(cur, f"SELECT {sel} FROM {L['source']} AS src WHERE {q(key)} IN ({marks}) LIMIT 5",  # nosec B608 - identifiers quoted by q(); values bound
+                {f"k{i}": k for i, k in enumerate(keys)})
+        names = [d[0] for d in cur.description]
+        for row in cur.fetchall():
+            vals = [f"{n}: {float(v) if isinstance(v, decimal.Decimal) else v}" for n, v in zip(names, row) if v is not None]
+            parts.append(f"{name}\n  " + "\n  ".join(vals[:40]))
+    if parts:
+        FEATURE["text"] = "\n\n".join(parts)[:4000]
+        push_panel()
 
 
 def live_text():
@@ -1873,10 +2112,11 @@ def explain_items():
 
 
 # ---------------------------------------------------------------------------- panel helpers
-SECTIONS = {"tables": ["status", "profile", "warehouse", "connect", "catalog", "tables", "selected", "mode", "modehelp", "opts", "in-view",
-                       "add-table", "add-tiles", "area", "refresh-live", "refresh-layers", "stop-live"],
-            "sql": ["status", "sqlform", "sql-layer", "add-tiles"],
-            "genie": ["status", "selected", "genieform", "ask-genie", "genie-cancel", "genie-new", "genie-answer", "followups"],
+SECTIONS = {"tables": ["status", "result", "profile", "warehouse", "connect", "catalog", "tables", "selected", "mode", "modehelp", "opts",
+                       "add-table", "add-tiles", "area", "refresh-layers", "stop-live", "feature"],
+            "sql": ["status", "result", "sqlform", "sql-layer", "add-tiles"],
+            "genie": ["status", "result", "selected", "genieform", "ask-genie", "genie-cancel", "genie-new", "genie-answer", "followups",
+                      "genie-follow", "save-genie-view"],
             "explain": ["status", "explainform", "explain", "explain-cancel", "explain-answer"]}
 ALL_ITEMS = sorted({i for v in SECTIONS.values() for i in v})
 MODE_HELP = {
@@ -1886,7 +2126,7 @@ MODE_HELP = {
 }
 
 
-GENIE_ITEMS = ("genieform", "ask-genie", "genie-new", "followups")
+GENIE_ITEMS = ("genieform", "ask-genie", "genie-new", "followups", "genie-follow", "save-genie-view")
 NO_GENIE = ("Genie isn't available for this account or workspace, so these options are greyed out. Ask your Databricks "
             "admin to enable Genie (AI/BI) and grant you access, then Connect again.")
 
@@ -1897,15 +2137,15 @@ def visibility(section, mode, s=None):
     for i in GENIE_ITEMS:
         vis[i]["enabled"] = bool(ok)
     vis["ask-genie"]["label"] = "Ask Genie" if ok else "Ask Genie (needs Genie)"
-    vis["genie-cancel"]["enabled"] = genie_running()
+    vis["genie-cancel"]["visible"] = section == "genie" and genie_running()     # only while something can be cancelled
+    j = EXPLAIN["job"]
+    vis["explain-cancel"]["visible"] = section == "explain" and j is not None and not j.done
     if section == "genie" and not ok:
         vis["genie-answer"] = {"visible": True, "text": NO_GENIE if (s or {}).get("host") else "Connect first; Genie options turn on when your account has Genie."}
     if section == "tables":
         dyn = mode == "dynamic"
-        for i in ("in-view", "area"):
-            vis[i]["visible"] = not dyn
-        for i in ("refresh-live", "stop-live"):
-            vis[i]["visible"] = dyn
+        vis["area"]["visible"] = not dyn
+        vis["stop-live"]["visible"] = dyn and bool(LIVE)
         vis["add-table"]["label"] = "Add to map" if dyn else "Load once"
     return vis
 
@@ -1923,15 +2163,21 @@ def form_fields(s):
     return {
         "opts": [{"id": "limit", "kind": "number", "integer": True, "label": "Row limit (per view)", "default": s.get("limit", DEFAULT_LIMIT),
                   "help": "Dynamic layers fetch at most this many rows for the view; zoom in for more detail."},
-                 {"id": "h3", "kind": "checkbox", "label": "H3 density when there are more rows than that", "default": s.get("h3", True),
+                 {"id": "h3", "kind": "checkbox", "label": "Show density cells over the row limit", "default": s.get("h3", True),
                   "help": "Over the row limit, a dynamic layer shows rows counted per H3 cell (sized to the zoom); zoom in for the rows."},
                  {"id": "geometry", "kind": "text", "label": "Geometry column", "default": "",
                   "help": "Leave empty to use the table's first GEOMETRY / GEOGRAPHY column."},
                  {"id": "name", "kind": "text", "label": "Layer name (optional)", "default": "",
-                  "help": "Leave empty to name the layer after the table."}],
+                  "help": "Leave empty to name the layer after the table."},
+                 {"id": "in_view", "kind": "checkbox", "label": "Load once: only the current view", "default": False,
+                  "help": "With 'Load once', fetch only the rows in the map view (ST_INTERSECTS in the warehouse)."},
+                 {"id": "filter", "kind": "text", "label": "Filter (SQL condition, optional)", "default": "",
+                  "help": "Only rows that match, run in the warehouse, e.g. road_class = 'primary' AND speed_kph > 50."},
+                 {"id": "time", "kind": "text", "label": "Time column (optional)", "default": "",
+                  "help": "A DATE / TIMESTAMP column to put the layer on RustGIS's time slider; 'auto' picks the first one."}],
         "explainform": [{"id": "model", "kind": "select", "label": "Model", "required": True,
                          "choices": s.get("models") or [DEFAULT_MODEL], "default": (s.get("models") or [DEFAULT_MODEL])[0],
-                         "help": "An image-capable model served by Foundation Model APIs in your workspace."},
+                         "help": "An image-capable model your workspace serves through Unity Gateway (AI Gateway), e.g. system.ai.claude-sonnet-4-6."},
                         {"id": "prompt", "kind": "select", "label": "Ask for", "required": True, "choices": list(PROMPTS),
                          "default": list(PROMPTS)[0]},
                         {"id": "question", "kind": "text", "label": "Your own question (optional)", "default": "",
@@ -1947,7 +2193,9 @@ def form_fields(s):
                       {"id": "related", "kind": "checkbox", "label": "Include the schema's other tables", "default": True,
                        "help": "Lets Genie join the selected table with up to 9 other spatial tables in its schema."},
                       {"id": "space", "kind": "text", "label": "Genie space ID (optional)", "default": "",
-                       "help": "Leave empty to use a space made for the selected table, or paste a curated space's ID."}],
+                       "help": "Leave empty to use a space made for the selected table, or paste a curated space's ID."},
+                      {"id": "view", "kind": "text", "label": "Save the answer as (optional)", "default": "",
+                       "help": "catalog.schema.view_name for 'Save answer as a view'. Empty: rustgis_genie_<question> next to the table."}],
     }
 
 
@@ -1962,7 +2210,7 @@ def status_text(s):
 def tree_nodes(rows):
     by_schema = {}
     for cat, sch, tbl, col, typ in rows:
-        by_schema.setdefault(sch, {}).setdefault(f"{cat}.{sch}.{tbl}", []).append(f"{col} {typ}")
+        by_schema.setdefault(sch, {}).setdefault(f"{cat}.{sch}.{tbl}", []).append(col)
     return [{"id": f"schema:{sch}", "label": sch, "count": len(tables),
              "children": [{"id": full, "label": full.split(".")[-1] + "  ·  " + ", ".join(cols)} for full, cols in sorted(tables.items())]}
             for sch, tables in sorted(by_schema.items())]
@@ -2059,6 +2307,15 @@ class MetaJob:
 
 
 def start_meta(catalog, want_catalogs=True):
+    """Main thread only: resolves the connection here (settings() is a host call), so the job's thread never has to."""
+    if not CONN.get("profile") or not CONN.get("warehouse_id"):
+        s = settings()
+        if not s.get("profile") or not s.get("warehouse_id"):
+            return None
+        CONN.update(profile=s["profile"], warehouse_id=s["warehouse_id"], rt=bool(s.get("rt")))
+    key = (CONN.get("profile"), CONN.get("warehouse_id"), catalog)
+    if time.time() - META.setdefault("failed", {}).get(key, 0) < 60:
+        return None                              # it just failed: don't retry on every panel redraw
     j = META["job"]
     if j is not None and not j.done and j.catalog == catalog and j.want_catalogs >= want_catalogs \
             and j.key == (CONN.get("profile"), CONN.get("warehouse_id")):
@@ -2081,9 +2338,12 @@ def meta_tick():
     if j.key != (CONN.get("profile"), CONN.get("warehouse_id")):
         return                                  # connected elsewhere since: stale
     if j.error is not None:
-        META["note"] = f"Couldn't list {j.catalog or 'the catalogs'}: {str(j.error).splitlines()[0][:200]}"
-        notify(META["note"], error=True)
-        push_panel()
+        note = f"Couldn't list {j.catalog or 'the catalogs'}: {str(j.error).splitlines()[0][:200]}"
+        META.setdefault("failed", {})[j.key + (j.catalog,)] = time.time()
+        if note != META.get("note"):             # the same error again: no new redraw (that would start another job)
+            META["note"] = note
+            notify(note, error=True)
+            push_panel()
         return
     s = settings()
     upd = {}
@@ -2183,6 +2443,8 @@ def cmd_panel_state(p, pv):
                    "catalog": {"options": [{"id": c, "label": c} for c in s.get("catalogs") or []]},
                    "modehelp": {"text": MODE_HELP.get(mode, MODE_HELP["dynamic"]) + ("\n" + live_text() if mode == "dynamic" else "")}},
                   genie_items(), explain_items())
+    if FEATURE["text"]:
+        items["feature"] = {"text": FEATURE["text"]}
     values = {}
     if prof:
         values["profile"] = prof
@@ -2423,23 +2685,98 @@ def _h3(p, pv):
     return v is not False
 
 
+def _filter(p, pv):
+    """A WHERE condition for the table, run in the warehouse. One condition only: no statements, comments or queries."""
+    f = (pick(p, pv, "filter", "opts") or "").strip()
+    if not f:
+        return None
+    bare = sql_skeleton(f, comment=";")          # quote-aware; a comment counts as a second statement
+    if ";" in bare or re.search(r"\b(select|insert|update|delete|merge|drop|create|alter|grant|call|union|from|with|"
+                                r"into|values|table|exec|execute)\b", bare, re.I):
+        raise RuntimeError("The filter is one SQL condition (e.g. road_class = 'primary'); use the SQL tab for queries.")
+    if CONN.get("rt") and rt_unsupported(bare):
+        raise RuntimeError(f"Lakehouse Real-Time warehouses don't support {', '.join(rt_unsupported(bare))}.")
+    return f
+
+
+def source_for(t, flt):
+    return f"(SELECT * FROM {quote_table(t)} WHERE {flt}\n)" if flt else quote_table(t)  # nosec B608 - table quoted; the condition is the user's own, checked by _filter
+
+
+def _time(p, pv):
+    return (pick(p, pv, "time", "opts") or "").strip() or None
+
+
+def time_column(cols, want):
+    """The DATE / TIMESTAMP column to bind to the time slider: the one asked for, or the first ('auto')."""
+    if not want:
+        return None
+    dates = [c for c, t in cols if re.match(r"(?i)(date|timestamp)", t or "")]
+    if want.lower() == "auto":
+        return dates[0] if dates else None
+    match = next((c for c, _ in cols if c.lower() == want.lower()), None)
+    if not match:
+        raise RuntimeError(f"No column '{want}'. Date and time columns here: {', '.join(dates) or 'none'}.")
+    return match
+
+
+PENDING_TIME = {}          # dynamic layer -> {col, until, next}: bound once RustGIS has drawn some of its features
+
+
+def bind_time(name, col, retry=False):
+    """Put a layer on RustGIS's time slider by its date column. Returns a note for the report. A layer read in place
+    can't be bound before it has drawn: with retry, the main loop tries again for a minute (time_tick)."""
+    if not col:
+        return ""
+    try:
+        call("time.bind", {"layer": name, "field": col})
+        return f" On the time slider by {col}."
+    except Exception as e:
+        if retry:
+            PENDING_TIME[name] = {"col": col, "until": time.time() + 60, "next": time.time() + 1}
+            return f" It goes on the time slider by {col} once it has drawn."
+        return f" (Couldn't bind the time slider to {col}: {str(e).splitlines()[0][:120]})"
+
+
+def time_tick():
+    for name, j in list(PENDING_TIME.items()):
+        if time.time() < j["next"]:
+            continue
+        if time.time() > j["until"] or name not in LIVE:
+            PENDING_TIME.pop(name, None)
+            continue
+        j["next"] = time.time() + 1
+        try:
+            call("time.bind", {"layer": name, "field": j["col"]}, timeout=10)
+            PENDING_TIME.pop(name, None)
+            notify(f"{name}: on the time slider by {j['col']}.")
+        except SystemExit:
+            raise
+        except Exception:
+            pass
+
+
 def cmd_add_table(p, pv):
     t = _table(p, pv)
+    flt, want_time = _filter(p, pv), _time(p, pv)
+    src = source_for(t, flt)
     mode = p.get("mode") or pv.get("mode") or "dynamic"
     if mode == "dynamic" or p.get("dynamic"):
         h3 = _h3(p, pv)
         save_settings({"h3": h3})
-        name, L = start_live(t, _geom(p, pv), _limit(p, pv), h3, name=_name(p, pv))
-        msg = f"Dynamic layer '{name}' ({L['secs']:.1f} s). " + view_note(name, L) + ". It refreshes as you pan and zoom."
+        name, L = start_live(t, _geom(p, pv), _limit(p, pv), h3, name=_name(p, pv), source=src, time_want=want_time)
+        msg = (f"Dynamic layer '{name}' ({L['secs']:.1f} s)" + (f", filtered by {flt}" if flt else "") + ". "
+               + view_note(name, L) + ". It refreshes as you pan and zoom." + bind_time(name, L.get("time"), retry=True))
         out = answer(msg, {"modehelp": {"text": MODE_HELP["dynamic"] + "\n" + live_text()}})
         out["layer"], out["kind"], out["count"] = name, L["kind"], L["count"]
         if L["kind"] == "h3":
             out["density"], out["cells"], out["resolution"] = L["dens"], L["dens_n"], L["res"]
         return out
-    in_view = p["in_view"] if "in_view" in p else bool(pv.get("in-view"))
+    in_view = p["in_view"] if "in_view" in p else bool((pv.get("opts") or {}).get("in_view") or pv.get("in-view"))
     bbox = map_extent() if in_view else None
     name = t.split(".")[-1] + (" (view)" if in_view else "")
-    report, _, _ = load(quote_table(t), _geom(p, pv), _name(p, pv) or name, _limit(p, pv), bbox, label=t, zoom=not in_view)
+    report, _, _ = load(src, _geom(p, pv), _name(p, pv) or name, _limit(p, pv), bbox, label=t, zoom=not in_view,
+                        time_want=want_time)
     return answer(report)
 
 
@@ -2448,8 +2785,9 @@ def cmd_add_in_box(p, pv):
     bbox = p.get("bbox") or (pv.get("area") or {}).get("bbox")
     if not bbox or len(bbox) != 4:
         raise RuntimeError("Draw a box on the map with 'Add table inside a box…' (or pass bbox).")
-    report, _, _ = load(quote_table(t), _geom(p, pv), _name(p, pv) or (t.split(".")[-1] + " (box)"), _limit(p, pv), bbox,
-                        label=t, zoom=False)
+    want_time = _time(p, pv)
+    report, _, _ = load(source_for(t, _filter(p, pv)), _geom(p, pv), _name(p, pv) or (t.split(".")[-1] + " (box)"),
+                        _limit(p, pv), bbox, label=t, zoom=False, time_want=want_time)
     return answer(report)
 
 
@@ -2480,6 +2818,12 @@ def cmd_refresh_layers(p, pv):
     for n in want:
         spec = reg.get(n)
         if not spec or n in LIVE or spec.get("kind") == "dynamic":
+            continue
+        if spec.get("kind") == "tiles":
+            lines.append(f"{n}: vector tiles (add them again to re-cut them)")
+            continue
+        if spec.get("kind") == "lakebase":           # never overwrite unsaved edits from a warehouse query
+            lines.append(f"{n}: a Lakebase layer (use 'Save Edits to Lakebase'; it reloads after saving)")
             continue
         progress(f"Refreshing {n}…")
         try:
@@ -2546,7 +2890,7 @@ def cmd_add_tiles(p, pv):
         source, label = f"({clean_sql(sql_text)}\n)", (pick(p, pv, "name", "sqlform") or "Databricks SQL")
     else:
         t = _table(p, pv)
-        source, label = quote_table(t), t
+        source, label = source_for(t, _filter(p, pv)), t
     base = (_name(p, pv) if not sql_text else None) or (label.split(".")[-1] if not sql_text else label) + " (tiles)"
     name = unique_name(base[:120])
     limit = int(p.get("limit") or TILE_LIMIT)
@@ -2628,11 +2972,11 @@ def finish_genie(job):
         note = place_genie(job, g)
     except Exception as e:
         note = f"Couldn't add Genie's result to the map ({str(e).splitlines()[0][:200]}); its answer is above."
-    if g["sql"]:
-        parts.append("SQL: " + re.sub(r"\s+", " ", g["sql"])[:600])
-    parts.append(note or "Genie answered without a query.")
+    parts.append("On the map: " + (note or "nothing (Genie answered without a query)."))
     if g.get("link"):
         parts.append(f"Open in Databricks: {g['link']}")
+    if g["sql"]:
+        parts.append("SQL Genie ran: " + re.sub(r"\s+", " ", g["sql"])[:600])
     parts.append("Steps: " + " → ".join(label for _, label in job.steps[1:]) + f" ({secs:.0f} s)")
     GENIE["text"] = "\n\n".join(x for x in parts if x)
     GENIE["follow"] = g["follow"]
@@ -2792,6 +3136,245 @@ def explain_tick():
         push_panel()
 
 
+def sql_string(text):
+    """A Databricks SQL string literal (for a COMMENT, where parameters can't go)."""
+    return "'" + str(text).replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def cmd_save_genie_view(p, pv):
+    """Save Genie's last query as a Unity Catalog view: governed, shareable, and a layer source like any table."""
+    j = GENIE["job"]
+    sql_text = (j.out or {}).get("sql") if j is not None and j.done and j.error is None else None
+    if not sql_text:
+        raise RuntimeError("Ask Genie first: its last answer needs a query to save.")
+    if CONN.get("rt"):
+        raise RuntimeError("Lakehouse Real-Time warehouses only run queries. Pick a Serverless or Pro warehouse, "
+                           "Connect, then save the view.")
+    view = (p.get("view") or (pv.get("genieform") or {}).get("view") or "").strip()
+    if not view:
+        if not j.table or j.table.count(".") != 2:
+            raise RuntimeError("Give the view a full name: catalog.schema.view_name.")
+        slug = re.sub(r"[^a-z0-9]+", "_", j.question.lower()).strip("_")[:40] or "answer"
+        view = ".".join(j.table.split(".")[:2] + [f"rustgis_genie_{slug}"])
+    if view.count(".") != 2 or not all(re.fullmatch(r"[\w\-]+", x) for x in view.split(".")):
+        raise RuntimeError("The view name is catalog.schema.view_name (letters, digits, _ and -).")
+    body = clean_sql(sql_text)
+    conn, _ = current()
+    cur = conn.cursor()
+    verb = "CREATE OR REPLACE VIEW" if p.get("replace") else "CREATE VIEW"
+    comment = sql_string(f"Saved from RustGIS (databricks-sql plugin). Genie question: {j.question}"[:900])
+    execute(cur, f"{verb} {quote_table(view)} COMMENT {comment} AS\n{body}")  # nosec B608 - view name checked and quoted; body is Genie's own SELECT
+    save_settings({"tree": None})                # the tree should show the new view on the next browse
+    out = answer(f"Saved Genie's answer as the view {view}. It's governed by Unity Catalog like any table: share it, "
+                 "or add it to the map from the tree (choose its catalog again to refresh the tree).")
+    out["view"] = view
+    return out
+
+
+SHARE_KEYS = ("kind", "source", "geom", "limit", "bbox", "label", "h3", "time", "minzoom", "maxzoom", "host")
+
+
+def cmd_share_sources(p, pv):
+    """Write the Databricks sources of this map's layers to a JSON file a colleague opens with open-shared: each layer
+    is re-created from Databricks under their own sign-in, so Unity Catalog decides what they see. No credentials,
+    profile names or warehouse ids are written."""
+    try:
+        names = [l.get("name") for l in call("host.layers") or []]
+    except Exception:
+        names = []
+    try:
+        names += [t.get("name") for t in (call("info.project") or {}).get("tileLayers") or [] if isinstance(t, dict)]
+    except Exception:
+        pass
+    reg = registry()
+    layers = [{"name": n, **{k: reg[n].get(k) for k in SHARE_KEYS if reg[n].get(k) is not None}}
+              for n in dict.fromkeys(names) if n in reg and reg[n].get("kind") in ("dynamic", "fixed", "tiles")]
+    if not layers:
+        raise RuntimeError("This map has no Databricks layers to share.")
+    path = os.path.expanduser((p.get("path") or "").strip()) or os.path.join(
+        os.path.expanduser("~/Desktop") if os.path.isdir(os.path.expanduser("~/Desktop")) else CACHE_DIR,
+        f"databricks-layers-{time.strftime('%Y%m%d-%H%M')}.json")
+    if not path.endswith(".json"):
+        path += ".json"
+    _write_json(path, {"format": "rustgis-databricks-sources", "version": 1, "plugin": VERSION, "layers": layers})
+    out = answer(f"Wrote {len(layers)} layer source(s) to {path}. Send it with the project: a colleague runs "
+                 "'Open shared sources' on it, and each layer is re-created from Databricks under their sign-in.")
+    out.update(path=path, layers=[l["name"] for l in layers])
+    return out
+
+
+def cmd_open_shared(p, pv):
+    """Re-create the layers of a shared-sources file from Databricks, with this user's connection."""
+    path = os.path.expanduser((p.get("path") or "").strip())
+    doc = _read_json(path, None) if path else None
+    if not doc or doc.get("format") != "rustgis-databricks-sources":
+        raise RuntimeError("Choose a file written by 'Share Databricks sources'.")
+    current()                                    # connected? (a clear error if not)
+    here, done, failed = settings().get("host"), [], []
+    for e in doc.get("layers") or []:
+        name, kind, src = e.get("name") or "Databricks layer", e.get("kind"), e.get("source")
+        try:
+            if not src or kind not in ("dynamic", "fixed", "tiles"):
+                raise RuntimeError("unknown kind")
+            if not trusted_source(src) and not p.get("allow_sql"):
+                raise RuntimeError("its source is free SQL; read it in the file, then open with \"allow_sql\": true to run it")
+            if kind == "dynamic":
+                n, _ = start_live(e.get("label") or name, e.get("geom"), int(e.get("limit") or DEFAULT_LIMIT),
+                                  e.get("h3", True), name=name, source=src, label=e.get("label"), time_want=e.get("time"))
+            elif kind == "fixed":
+                _, _, n = load(src, e.get("geom"), name, int(e.get("limit") or DEFAULT_LIMIT), e.get("bbox"),
+                               label=e.get("label") or name, zoom=False, time_want=e.get("time"))
+            else:
+                n = unique_name(name)
+                build_tiles(src, e.get("geom"), n, int(e.get("limit") or TILE_LIMIT), e.get("label") or name,
+                            e.get("minzoom"), e.get("maxzoom"))
+            done.append(n)
+        except Exception as ex:
+            failed.append(f"{name}: {str(ex).splitlines()[0][:160]}")
+    other = any(e.get("host") and here and e["host"] != here for e in doc.get("layers") or [])
+    report = (f"Re-created {len(done)} of {len(doc.get('layers') or [])} layer(s) from Databricks."
+              + (" They were shared from another workspace; the same tables must exist in yours." if other else "")
+              + ("\nCouldn't: " + "; ".join(failed) if failed else ""))
+    out = answer(report)
+    out.update(layers=done, failed=failed)
+    return out
+
+
+def _lakebase(p):
+    """(psycopg connection, details) for the project in params, or the one used last."""
+    import lakebase
+    from databricks.sdk import WorkspaceClient
+    profile = (p.get("profile") or LAKEBASE.get("profile") or CONN.get("profile") or settings().get("profile") or "").strip()
+    project = (p.get("project") or LAKEBASE.get("project") or "").strip()
+    if not profile:
+        raise RuntimeError("Connect to Databricks first (or pass profile).")
+    w = WorkspaceClient(config=sdk_config(profile))
+    if not project:
+        names = [x.name.split("/")[-1] for x in w.postgres.list_projects()][:40]
+        raise RuntimeError("Name a Lakebase project: " + (", ".join(names) or "none in this workspace"))
+    progress("Signing in to Lakebase…")
+    conn, d = lakebase.connect(w, project, p.get("branch") or LAKEBASE.get("branch_arg"), p.get("endpoint"),
+                               (p.get("database") or LAKEBASE.get("database") or "databricks_postgres").strip())
+    LAKEBASE.update(profile=profile, project=project, branch_arg=p.get("branch") or LAKEBASE.get("branch_arg"),
+                    database=d["database"])
+    return conn, d
+
+
+def cmd_lakebase_connect(p, pv):
+    """List a Lakebase project's PostGIS tables (signed in with a 1-hour Databricks credential)."""
+    import lakebase
+    conn, d = _lakebase(p)
+    try:
+        tables = lakebase.spatial_tables(conn)
+    finally:
+        conn.close()
+    out = answer(f"Lakebase {d['branch'].split('/')[1]} / {d['branch'].split('/')[-1]} / {d['database']} as {d['user']}: "
+                 + (f"{len(tables)} PostGIS table(s): " + ", ".join(t["table"] for t in tables[:30]) +
+                    ". Add one with lakebase-add to edit it." if tables else "no PostGIS tables."))
+    out.update(tables=tables, **d)
+    return out
+
+
+def cmd_lakebase_add(p, pv):
+    """A Lakebase PostGIS table as a layer you can edit: rows go to a GeoPackage (and a snapshot of it), and
+    lakebase-save writes your edits back by primary key."""
+    import lakebase
+    import shutil
+    table = (p.get("table") or "").strip()
+    if not table:
+        raise RuntimeError("Name the Lakebase table (schema.table).")
+    conn, d = _lakebase(p)
+    try:
+        info = lakebase.table_info(conn, table, p.get("geometry"))
+        where = (p.get("where") or "").strip() or None
+        if where and re.search(r";|--|/\*", where):
+            raise RuntimeError("The where is one SQL condition.")
+        limit = max(1, min(int(p.get("limit") or 50_000), MAX_ROWS))
+        feats = lakebase.fetch(conn, info, where, limit)
+    finally:
+        conn.close()
+    name = unique_name((p.get("name") or f"{info['table']} (Lakebase)").strip()[:120])
+    path = new_layer_path(f"lakebase_{info['schema']}_{info['table']}")
+    types = gpkg_types([(c, "STRING" if t in ("text", "character varying", "uuid", "json", "jsonb") else
+                         "DOUBLE" if t in ("double precision", "real", "numeric") else
+                         "BIGINT" if t in ("integer", "bigint", "smallint") else "DATE" if t == "date" else
+                         "TIMESTAMP" if t.startswith("timestamp") else "BOOLEAN" if t == "boolean" else "STRING")
+                        for c, t in info["cols"]])
+    fc = {"type": "FeatureCollection", "features": feats}
+    spec = {"kind": "lakebase", "source": f"{info['schema']}.{info['table']}", "lakebase": {**info, "cols": info["cols"]},
+            "project": LAKEBASE["project"], "branch": d["branch"], "database": d["database"], "endpoint": d["endpoint"],
+            "where": where, "limit": limit, "path": path, "snapshot": path[:-5] + ".orig.gpkg", "types": types, "label": name,
+            "profile": LAKEBASE["profile"]}
+    _write(path, fc, types_hint=types, bounds=fc_bounds(fc), meta=spec)
+    shutil.copyfile(path, spec["snapshot"])
+    call("layer.addData", {"path": path, "name": name, "stream": True})
+    register(name, spec)
+    zoom_to(name, fc_bounds(fc))
+    out = answer(f"Added '{name}': {len(feats):,} rows from Lakebase {info['schema']}.{info['table']} "
+                 + (f"(the first {limit:,} by {info['pk']}; saving only touches those) " if len(feats) >= limit else "")
+                 + f"(key {info['pk']}, SRID {info['srid']}). Edit it in RustGIS and save the edits, then run "
+                 "'Save Edits to Lakebase' (lakebase-save) to write them back.")
+    out.update(layer=name, rows=len(feats))
+    return out
+
+
+def cmd_lakebase_save(p, pv):
+    """Write a Lakebase layer's saved edits back: INSERT / UPDATE / DELETE by primary key in one transaction, then
+    reload it from Lakebase. With preview, only count the changes."""
+    import lakebase
+    import shutil
+    reg = registry()
+    names = [p["layer"]] if p.get("layer") else [n for n, v in reg.items() if v.get("kind") == "lakebase"]
+    try:
+        on_map = {l.get("name") for l in call("host.layers") or []}
+    except Exception:
+        on_map = set()
+    names = [n for n in names if n in reg and reg[n].get("kind") == "lakebase" and (p.get("layer") or n in on_map)]
+    if not names:
+        raise RuntimeError("No Lakebase layer to save (add one with lakebase-add).")
+    lines, totals = [], []
+    for name in names:
+        spec = reg[name]
+        info = spec["lakebase"]
+        ins, upd, dels = lakebase.diff(spec["snapshot"], spec["path"], info["pk"], info["cols"])
+        counts = f"{len(ins)} new, {len(upd)} changed, {len(dels)} deleted"
+        before = len(lakebase.gpkg_rows(spec["snapshot"], info["pk"], [c for c, _ in info["cols"]]))
+        if dels and not p.get("preview") and not p.get("confirm_deletes") and (len(dels) > 50 or len(dels) > 0.2 * before):
+            raise RuntimeError(f"{name}: this would delete {len(dels):,} of {before:,} rows in Lakebase. Check with "
+                               "'preview', then save again with \"confirm_deletes\": true.")
+        if p.get("preview") or not (ins or upd or dels):
+            lines.append(f"{name}: {counts}" + (" (preview: nothing written)" if p.get("preview") and (ins or upd or dels) else ""))
+            continue
+        conn, _ = _lakebase({"project": spec["project"], "branch": spec["branch"], "database": spec["database"],
+                             "profile": spec.get("profile")})
+        try:
+            res = lakebase.apply(conn, info, ins, upd, dels)
+            shutil.copyfile(spec["path"], spec["snapshot"])    # committed: never apply these changes twice
+            limit = int(spec.get("limit") or 50_000)
+            try:
+                feats = lakebase.fetch(conn, info, spec.get("where"), limit)     # fresh keys for the new rows
+            except Exception as e:
+                totals.append(res)
+                lines.append(f"{name}: wrote {counts} to Lakebase, but couldn't reload it ({str(e).splitlines()[0][:120]}); "
+                             "new rows show without their keys until you add the table again")
+                continue
+        finally:
+            conn.close()
+        fc = {"type": "FeatureCollection", "features": feats}
+        _write(spec["path"], fc, types_hint=spec.get("types"), bounds=fc_bounds(fc), meta=spec)
+        shutil.copyfile(spec["path"], spec["snapshot"])
+        _reload(name)
+        totals.append(res)
+        lines.append(f"{name}: wrote {counts} to Lakebase {spec['source']} and reloaded it ({len(feats):,} rows"
+                     + (f", the first {limit:,}" if len(feats) >= limit else "") + ")")
+    out = answer(". ".join(lines) + ".")
+    out["results"] = totals
+    return out
+
+
+LAKEBASE = {}
+
+
 def cmd_genie_cancel(p, pv):
     j = GENIE["job"]
     if j is None or j.done:
@@ -2814,6 +3397,8 @@ def cmd_genie_new(p, pv):
 
 
 COMMANDS = {"connect": cmd_connect, "browse": cmd_browse, "add-table": cmd_add_table, "add-in-box": cmd_add_in_box, "add-tiles": cmd_add_tiles,
+            "save-genie-view": cmd_save_genie_view, "share-sources": cmd_share_sources, "open-shared": cmd_open_shared,
+            "lakebase-connect": cmd_lakebase_connect, "lakebase-add": cmd_lakebase_add, "lakebase-save": cmd_lakebase_save,
             "sql-layer": cmd_sql_layer, "select-table": cmd_select_table, "panel-state": cmd_panel_state,
             "section": cmd_section, "mode": cmd_mode, "refresh-live": cmd_refresh_live, "stop-live": cmd_stop_live,
             "ask-genie": cmd_ask_genie, "genie-follow": cmd_genie_follow, "genie-new": cmd_genie_new,
@@ -2872,6 +3457,13 @@ def main():
                 raise
             except Exception as e:
                 log(f"Re-attach failed: {e}")
+        elif isinstance(msg, dict) and msg.get("event") == "selection" and any(L.get("slim") for L in LIVE.values()):
+            try:
+                show_selected()
+            except SystemExit:
+                raise
+            except Exception as e:
+                log(f"Selected feature: {e}")
         elif isinstance(msg, dict) and msg.get("event") == "layers" and LIVE:
             try:
                 forget_removed({l.get("name") for l in call("host.layers") or []})
@@ -2891,6 +3483,7 @@ def main():
             notify(f"Dynamic refresh failed: {e}", error=True)
         try:
             meta_tick()
+            time_tick()
             genie_tick()
             explain_tick()
         except SystemExit:

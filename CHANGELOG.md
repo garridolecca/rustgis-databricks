@@ -2,7 +2,27 @@
 
 What changed in each release of the Databricks SQL plugin for RustGIS, newest first.
 
-## v0.5.1 (unreleased)
+## v0.6.0 (unreleased)
+
+### Faster
+- **Connect in ~3 s** (was 30–46 s): Genie checks and the warehouse list in parallel; the catalog list and spatial-table scan in the background, with a per-catalog cache. `"wait": true` for the old behaviour.
+- **Lakehouse Real-Time tuning:** 0.1 s debounce and 10% padding on Real-Time warehouses; a one-time tip when refreshes are slow and the workspace has one.
+- **Slim refresh:** dynamic layers fetch only geometry, key, label and measure while panning; the full row comes on selection (**Selected feature**).
+- **Areas already loaded:** the last 8 views per dynamic layer, for 5 minutes, are redrawn without a query.
+
+### New
+- **Vector tiles** (`add-tiles`): one query, an MVT/MBTiles pyramid cut locally (`tiles.py`, stdlib only), drawn by RustGIS at every zoom.
+- **Filters and the time slider:** `filter` (a SQL condition run in the warehouse) and `time` (a DATE/TIMESTAMP column, or `auto`). GeoPackage `DATE`/`DATETIME` types; time layers are held in memory so the slider binds.
+- **Save a Genie answer as a Unity Catalog view** (`save-genie-view`).
+- **Projects that travel:** layers are adopted from the saved project file (each GeoPackage carries its source), so a colleague's copy reconnects; names are per project. `share-sources` / `open-shared` for a JSON hand-off.
+- **Edit in Lakebase** (`lakebase-connect`, `lakebase-add`, `lakebase-save`): PostGIS tables as editable layers; edits written back by primary key in one transaction (`lakebase.py`, `psycopg`).
+- **Assistant skill** `databricks-map` for RustGIS's AI Assistant.
+- SQL Real-Time can't run is refused up front; Genie rules r3 avoid those functions; text-only Genie replies say what Genie said.
+
+### Panel (from a UX review grounded in Field's *Cartography* and Desbarats' *Practical Charts*)
+- Last result under the connection line; Cancel Genie / Cancel explanation, shown only while running; **Ask this follow-up** instead of running on selection; *Refresh now* folded into **Refresh all Databricks layers**; *Only the current view* moved into Options; tree labels without column types; density legend on round-number classes; Genie's answer ordered answer → map → link → SQL → steps.
+
+## v0.5.1 (folded into 0.6.0)
 
 ### Lakehouse Real-Time warehouses
 - Works with **Lakehouse//RT** (Beta) warehouses. The plugin now installs `databricks-sql-connector[pyarrow,kernel]>=4.9`, which detects a Real-Time warehouse and talks to it through the Statement Execution API instead of Thrift.

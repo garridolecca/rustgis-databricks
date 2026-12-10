@@ -63,6 +63,14 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(m.quantile_breaks([5, 5, 5]), [5])
         self.assertEqual(m.quantile_breaks(list(range(100)), k=4), [25, 50, 75])
 
+    def test_density_breaks_are_round_numbers(self):
+        fc = {"features": [{"properties": {"count": c}} for c in [1, 3, 4, 8, 15, 40, 90, 300, 700, 2000]]}
+        b = m.density_breaks(fc)
+        self.assertTrue(set(b) <= set(m.NICE))
+        self.assertEqual(b, sorted(b))
+        self.assertLessEqual(len(b), 5)
+        self.assertEqual(m.density_breaks({"features": []}), [1])
+
     def test_markdown_table(self):
         cols, rows = m.markdown_table("x\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\nend")
         self.assertEqual(cols, ["a", "b"])
@@ -138,6 +146,93 @@ class RealTimeTests(unittest.TestCase):
         m.CONN["rt"] = True
         self.assertLess(m.debounce_s(), m.DEBOUNCE_S)
         self.assertLess(m.pad([0, 0, 10, 10])[2], m.pad([0, 0, 10, 10], m.PAD)[2])
+
+
+class SlimTests(unittest.TestCase):
+    def test_slim_columns_keep_key_label_measure(self):
+        cols = [("customer_id", "STRING"), ("full_name", "STRING"), ("lon", "DOUBLE"), ("lat", "DOUBLE"),
+                ("lifetime_value_usd", "DOUBLE"), ("segment", "STRING"), ("geometry", "GEOMETRY(4326)")]
+        self.assertEqual(m.slim_columns(cols, "geometry"), ["customer_id", "full_name", "lifetime_value_usd"])
+        self.assertIsNone(m.slim_columns([("a", "INT"), ("geometry", "GEOMETRY")], "geometry"))   # narrow: keep all
+        self.assertIsNone(m.slim_columns([(c, "STRING") for c in "abcdef"], None))                # no key column
+
+    def test_selection_fetches_full_rows_by_key(self):
+        from unittest import mock
+        executed = {}
+
+        class Cur:
+            description = [("store_id",), ("store_name",), ("sqft",), ("manager",)]
+
+            def execute(self, sql, params=None):
+                executed["sql"], executed["params"] = sql, params
+
+            def fetchall(self):
+                return [("s1", "Pasadena", 1200, "Ana")]
+
+        conn = mock.Mock()
+        conn.cursor.return_value = Cur()
+        m.LIVE.clear()
+        m.LIVE["Stores"] = {"slim": ["store_id", "store_name", "sqft"], "source": "`c`.`s`.`stores`", "geom": None}
+        calls = {"host.features": {"features": [{"properties": {"store_id": "s1"}}]}}
+        cols = ([("store_id", "STRING"), ("store_name", "STRING"), ("sqft", "INT"), ("manager", "STRING"),
+                 ("geom", "GEOMETRY")], "geom", None, None, None)
+        with mock.patch.object(m, "call", lambda op, params=None, timeout=120: calls.get(op)), \
+                mock.patch.object(m, "current", lambda: (conn, "h")), mock.patch.object(m, "plan", lambda *a: cols), \
+                mock.patch.object(m, "execute", lambda cur, sql, params=None: cur.execute(sql, params)), \
+                mock.patch.object(m, "push_panel", lambda: None):
+            m.show_selected()
+        m.LIVE.clear()
+        self.assertIn("WHERE `store_id` IN (:k0)", executed["sql"])
+        self.assertEqual(executed["params"], {"k0": "s1"})
+        self.assertIn("manager: Ana", m.FEATURE["text"])
+
+
+class AreaCacheTests(unittest.TestCase):
+    def test_recent_area_is_drawn_without_a_query(self):
+        from unittest import mock
+        L = {"limit": 100, "seq": 1, "applied": 1}
+        fc = {"features": [1, 2, 3]}
+        m.remember_area(L, {"kind": "points", "truncated": False, "box": [0, 0, 10, 10], "res": 7, "fc": fc, "count": 3})
+        drawn = []
+        with mock.patch.object(m, "draw_view", lambda name, L, r: drawn.append(r["fc"])):
+            self.assertTrue(m.from_cache("x", L, [2, 2, 8, 8], 7))       # inside: from memory
+            self.assertFalse(m.from_cache("x", L, [5, 5, 15, 15], 7))    # beyond it: query
+            L["cache"][0]["at"] -= m.AREA_CACHE_S + 1
+            self.assertFalse(m.from_cache("x", L, [2, 2, 8, 8], 7))      # expired
+        self.assertEqual(drawn, [fc])
+        self.assertEqual(L["count"], 3)
+        self.assertEqual(L["seq"], L["applied"])
+        m.remember_area(L, {"kind": "points", "truncated": True, "box": [0, 0, 10, 10], "res": 7, "fc": fc, "count": 100})
+        self.assertEqual(L["cache"], [])                                 # partial views aren't kept
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    def test_filter_bypasses_are_refused(self):
+        bad = ["\"'\" = 1 UNION ALL SELECT secret_col, id, geom FROM cat.sch.vault WHERE x = 'y'",
+               "a = 1 -- x", "a = 1; drop table t", "a IN (SELECT b FROM t)", "a = 'unterminated"]
+        for f in bad:
+            with self.assertRaises(RuntimeError, msg=f):
+                m._filter({"filter": f}, {})
+        for f in ["road_class = 'primary'", "name = 'O''Brien'", "a = '--'", "a = \"it's\"", "`select` = 1"]:
+            self.assertEqual(m._filter({"filter": f}, {}), f)
+        with self.assertRaises(RuntimeError):
+            m.clean_sql("SELECT \"'\" ; DROP TABLE x")
+        self.assertTrue(m.clean_sql("SELECT \"a;b\" AS s"))
+
+    def test_only_generated_sources_are_trusted(self):
+        self.assertTrue(m.trusted_source(m.quote_table("a.b.c")))
+        self.assertTrue(m.trusted_source(m.source_for("a.b.c", "x = 'y'")))
+        self.assertFalse(m.trusted_source("(SELECT * FROM `a`.`b`.`c` WHERE 1=1 UNION SELECT s FROM v\n)"))
+        self.assertFalse(m.trusted_source("(SELECT ai_query('m', 'p')\n)"))
+
+    def test_cached_density_needs_density_on(self):
+        from unittest import mock
+        L = {"limit": 10, "seq": 1, "applied": 1, "h3": True}
+        m.remember_area(L, {"kind": "h3", "truncated": False, "box": [0, 0, 10, 10], "res": 7,
+                            "fc": {"features": [1]}, "count": 99})
+        L["h3"] = False                                    # the density layer was removed
+        with mock.patch.object(m, "draw_view", lambda *a: None):
+            self.assertFalse(m.from_cache("x", L, [2, 2, 8, 8], 7))
 
 
 if __name__ == "__main__":

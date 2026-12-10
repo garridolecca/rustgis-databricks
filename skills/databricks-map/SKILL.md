@@ -36,6 +36,12 @@ e.g. "Stores 2") and row counts. Use that exact name in any later `layer.*` comm
 | A question across the whole workspace | `ask-genie` `{"question": "...", "scope": "workspace", "wait": true}` |
 | What the map shows / patterns / outliers | `explain` `{"prompt": "Explain this map", "wait": true}` |
 | Re-run every Databricks layer | `refresh-layers` `{}` |
+| A big line/polygon table (road network, parcels) at every zoom | `add-tiles` `{"table": "..."}` (one query, vector tiles; no re-query when panning) |
+| Only some rows | add `"filter": "road_class = 'primary'"` (one SQL condition) to `add-table` / `add-tiles` |
+| Animate over time | add `"time": "auto"` (or a date column) to `add-table`: the layer goes on the time slider |
+| Keep a Genie answer | `save-genie-view` `{"view": "catalog.schema.name"}` (a Unity Catalog view; not on Real-Time warehouses) |
+| Hand the map to a colleague | `share-sources` `{"path": "..."}`; they run `open-shared` `{"path": "..."}` |
+| Edit data | Lakebase (Postgres): `lakebase-connect` `{"project": "..."}` lists tables, `lakebase-add` `{"table": "schema.table"}` adds one, the user edits and saves in RustGIS, then `lakebase-save` `{"preview": true}` to show the changes and `lakebase-save` `{}` to write them. Always preview and get the user's OK before writing. |
 
 The plugin styles each new layer by its main numeric column (quantile breaks) by itself. Don't follow with a
 `layer.symbology` quantile/natural-breaks call: these layers are read in place and RustGIS can't class them before

@@ -390,6 +390,21 @@ def tiles_for_zoom(prepared, z, layer, top, keep=None):
     return out
 
 
+MAX_TILES_PER_ZOOM = 60_000
+
+
+def tiles_spanned(prepared, z):
+    """About how many tiles the features touch at zoom z (each feature's own box, so sparse data counts little)."""
+    n, seen = 1 << z, set()
+    for _, _, (x0, y0, x1, y1), _ in prepared:
+        for tx in range(int(x0 * n), min(int(x1 * n), n - 1) + 1):
+            for ty in range(int(y0 * n), min(int(y1 * n), n - 1) + 1):
+                seen.add((tx, ty))
+                if len(seen) > MAX_TILES_PER_ZOOM:
+                    return len(seen)
+    return len(seen)
+
+
 def write_mbtiles(path, features, layer, minzoom=None, maxzoom=None, name=None, progress=None):
     """Cut `features` ({"wkb", "properties"}) into an MBTiles pyramid. Returns a summary dict."""
     prepared = prepare(features)
@@ -404,9 +419,11 @@ def write_mbtiles(path, features, layer, minzoom=None, maxzoom=None, name=None, 
     south = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * ys1))))
     bounds = [west, south, east, north]
     fit = zoom_to_fit(bounds)
-    minzoom = max(0, fit - 1) if minzoom is None else int(minzoom)
-    maxzoom = min(16, fit + 7) if maxzoom is None else int(maxzoom)
+    minzoom = max(0, fit - 1) if minzoom is None else max(0, min(22, int(minzoom)))
+    maxzoom = min(16, fit + 7) if maxzoom is None else max(0, min(22, int(maxzoom)))
     maxzoom = max(maxzoom, minzoom)
+    while maxzoom > minzoom and tiles_spanned(prepared, maxzoom) > MAX_TILES_PER_ZOOM:
+        maxzoom -= 1                              # keep the pyramid (and the time it takes) bounded
     tmp = path + ".tmp"
     if os.path.exists(tmp):
         os.remove(tmp)

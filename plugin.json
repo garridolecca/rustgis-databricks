@@ -1,7 +1,7 @@
 {
   "id": "databricks-sql",
   "name": "Databricks SQL",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "A Databricks panel for RustGIS: pick a CLI profile and SQL warehouse, browse Unity Catalog for GEOMETRY / GEOGRAPHY tables, and load them once or as dynamic layers that re-query the view as you pan and zoom (as H3 density when the view holds more rows than the limit). Layers refresh in place and come back with a saved project. Run SQL, ask Genie about a table or Genie One about the whole workspace, and have a model on your workspace explain the map. Signs in with a Databricks CLI profile.",
   "author": "Jhonatan Garrido-Lecca",
   "homepage": "https://github.com/garridolecca/rustgis-databricks",
@@ -140,11 +140,19 @@
       "params": "{}"
     },
     {
+      "id": "save-genie-view",
+      "label": "Save Genie Answer\nas a View",
+      "icon": "save",
+      "help": "Save Genie's last query as a Unity Catalog view, so it's governed, shareable and a layer source like any table. Needs CREATE TABLE on the schema; not on Lakehouse Real-Time warehouses.",
+      "params": "{\"view\"?: \"catalog.schema.view_name\", \"replace\"?: false}",
+      "timeout": 120
+    },
+    {
       "id": "explain",
       "label": "Explain\nthis Map",
       "icon": "assistant",
-      "help": "Send the map and its layers to an image-capable model on your Databricks workspace (Foundation Model APIs) and get an explanation. No API key: your CLI profile signs in.",
-      "params": "{\"model\"?: \"databricks-claude-sonnet-4-6\", \"prompt\"?: \"Explain this map\"|\"Patterns and outliers\"|…, \"question\"?: \"your own question\", \"wait\"?: true}",
+      "help": "Send the map and its layers to an image-capable model on your Databricks workspace (Unity Gateway (AI Gateway)) and get an explanation. No API key: your CLI profile signs in.",
+      "params": "{\"model\"?: \"system.ai.claude-sonnet-4-6\", \"prompt\"?: \"Explain this map\"|\"Patterns and outliers\"|…, \"question\"?: \"your own question\", \"wait\"?: true}",
       "timeout": 300
     },
     {
@@ -182,6 +190,46 @@
       "help": "Redraw the Databricks panel.",
       "params": "{}",
       "timeout": 180
+    },
+    {
+      "id": "share-sources",
+      "label": "Share Databricks\nSources",
+      "icon": "save",
+      "help": "Write this map's Databricks layer sources (table or SQL, filter, limits; never credentials) to a JSON file. A colleague opens it with 'Open Shared Sources' and each layer is re-created from Databricks under their own sign-in.",
+      "params": "{\"path\"?: \"file.json\" (default: the Desktop)}",
+      "timeout": 60
+    },
+    {
+      "id": "open-shared",
+      "label": "Open Shared\nSources",
+      "icon": "add_layer",
+      "help": "Re-create the layers of a file written by 'Share Databricks Sources', from Databricks, with your connection (Unity Catalog decides what you see).",
+      "params": "{\"path\": \"file.json\", \"allow_sql\"?: false (also re-run layers whose source is free SQL, not a table)}",
+      "timeout": 1800
+    },
+    {
+      "id": "lakebase-connect",
+      "label": "Lakebase\nTables",
+      "icon": "database",
+      "help": "List a Lakebase Postgres project's PostGIS tables, signed in with a 1-hour Databricks credential (never a stored password).",
+      "params": "{\"project\": \"Lakebase project id\", \"branch\"?: \"production\", \"database\"?: \"databricks_postgres\", \"profile\"?: \"CLI profile (default: the connected one)\"}",
+      "timeout": 120
+    },
+    {
+      "id": "lakebase-add",
+      "label": "Edit a\nLakebase Table",
+      "icon": "add_layer",
+      "help": "Add a Lakebase PostGIS table as a layer you can edit. Edit and save in RustGIS, then 'Save Edits to Lakebase' writes them back by primary key.",
+      "params": "{\"table\": \"schema.table\", \"project\"?: \"Lakebase project (default: the last one)\", \"branch\"?: \"production\", \"where\"?: \"SQL condition\", \"limit\"?: 50000, \"name\"?: \"layer name\"}",
+      "timeout": 300
+    },
+    {
+      "id": "lakebase-save",
+      "label": "Save Edits\nto Lakebase",
+      "icon": "save",
+      "help": "Write the saved edits of Lakebase layers back (INSERT / UPDATE / DELETE by primary key, in one transaction), then reload them. With preview, only count the changes.",
+      "params": "{\"layer\"?: \"layer name (default: every Lakebase layer on the map)\", \"preview\"?: false, \"confirm_deletes\"?: false (needed to delete more than 50 rows or 20% of the layer)}",
+      "timeout": 300
     }
   ],
   "panel": {
@@ -219,6 +267,12 @@
         "id": "status",
         "label": "Connection",
         "text": "Not connected. Choose a Databricks CLI profile and a SQL warehouse, then Connect."
+      },
+      {
+        "kind": "text",
+        "id": "result",
+        "label": "Last result",
+        "text": "—"
       },
       {
         "kind": "choice",
@@ -288,13 +342,6 @@
         "label": "Options"
       },
       {
-        "kind": "checkbox",
-        "id": "in-view",
-        "label": "Only the current view",
-        "default": false,
-        "help": "Filter on the warehouse with ST_INTERSECTS against the map view."
-      },
-      {
         "kind": "button",
         "command": "add-table",
         "label": "Add to map"
@@ -313,19 +360,19 @@
       },
       {
         "kind": "button",
-        "command": "refresh-live",
-        "label": "Refresh now"
-      },
-      {
-        "kind": "button",
         "command": "refresh-layers",
-        "label": "Refresh layers",
-        "help": "Re-query Databricks layers in place: the ones chosen in the Layers list, or all of them."
+        "label": "Refresh all Databricks layers",
+        "help": "Re-query every Databricks layer in place (styling kept), or only the ones chosen in the Layers list."
       },
       {
         "kind": "button",
         "command": "stop-live",
-        "label": "Stop dynamic layers"
+        "label": "Stop following the map"
+      },
+      {
+        "kind": "text",
+        "id": "feature",
+        "label": "Selected feature (full row from Databricks)"
       },
       {
         "kind": "form",
@@ -352,7 +399,7 @@
       {
         "kind": "button",
         "command": "genie-cancel",
-        "label": "Cancel",
+        "label": "Cancel Genie",
         "help": "Stop the question Genie is working on."
       },
       {
@@ -371,8 +418,17 @@
         "kind": "choice",
         "id": "followups",
         "label": "Follow-up ideas",
+        "help": "Choose one, then 'Ask this follow-up'."
+      },
+      {
+        "kind": "button",
         "command": "genie-follow",
-        "help": "Choose one to ask it. Needs Genie (AI/BI) in your Databricks workspace. Greyed out when your account doesn't have it."
+        "label": "Ask this follow-up"
+      },
+      {
+        "kind": "button",
+        "command": "save-genie-view",
+        "label": "Save answer as a view"
       },
       {
         "kind": "form",
@@ -388,18 +444,12 @@
       {
         "kind": "button",
         "command": "explain-cancel",
-        "label": "Cancel"
+        "label": "Cancel explanation"
       },
       {
         "kind": "text",
         "id": "explain-answer",
         "label": "Explanation",
-        "text": "—"
-      },
-      {
-        "kind": "text",
-        "id": "result",
-        "label": "Last result",
         "text": "—"
       }
     ]

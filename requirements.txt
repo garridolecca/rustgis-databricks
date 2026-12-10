@@ -1,2 +1,3 @@
 databricks-sql-connector[pyarrow,kernel]>=4.9,<5
-databricks-sdk>=0.50,<1
+databricks-sdk>=0.81,<1
+psycopg[binary]>=3.1,<4
