@@ -205,11 +205,15 @@ rustgis-cli run \
   --cmd 'plugin:databricks-sql/browse={"catalog":"main","schema":"spatial_demo"}' \
   --cmd 'plugin:databricks-sql/add-table={"table":"main.spatial_demo.stores"}' \
   --cmd 'plugin:databricks-sql/sql-layer={"name":"Customers per H3 cell","sql":"SELECT cell, n, st_setsrid(st_geomfromwkt(h3_boundaryaswkt(cell)), 4326) AS geom FROM (SELECT h3_longlatash3(lon, lat, 8) AS cell, count(*) AS n FROM main.spatial_demo.customers GROUP BY 1)"}' \
-  --cmd 'layer.symbology={"layer":"Customers per H3 cell","type":"graduated","field":"n","classes":5,"method":"quantile","ramp":"Viridis"}' \
   --save stores.rgis
 
 rustgis-cli render stores.rgis stores.png --tiles 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
 ```
+
+The plugin styles each layer by its main measure itself (here `n`, with quantile breaks). Don't add a
+`layer.symbology` quantile step: its layers are stream GeoPackages, and RustGIS can't class those before they're drawn.
+Layer names are unique across every project the plugin has seen, so a name you've used before comes back as "Name 2".
+Read the actual name from each command's `report` before you script more steps against it.
 
 **SQL tips:**
 - `GROUP BY` can't take a `GEOMETRY` column. Aggregate first, then build the geometry in an outer query, as above.
