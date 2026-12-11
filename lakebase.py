@@ -93,7 +93,7 @@ def fetch(conn, info, where=None, limit=50_000):
     sel = ", ".join(ident(c) for c, _ in info["cols"])
     g = ident(info["geom"])
     geom4326 = f"ST_AsBinary(ST_Transform({g}, 4326))" if info["srid"] not in (0, 4326) else f"ST_AsBinary({g})"
-    q = (f"SELECT {sel}, {geom4326} FROM {ident(info['schema'])}.{ident(info['table'])} WHERE {g} IS NOT NULL"
+    q = (f"SELECT {sel}, {geom4326} FROM {ident(info['schema'])}.{ident(info['table'])} WHERE {g} IS NOT NULL"  # nosec B608 - identifiers quoted; where passed main._filter
          + (f" AND ({where})" if where else "") + f" ORDER BY {ident(info['pk'])} LIMIT {int(limit)}")
     feats = []
     with conn.cursor() as cur:

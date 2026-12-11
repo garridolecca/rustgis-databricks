@@ -267,5 +267,31 @@ class SimplePanelTests(unittest.TestCase):
         self.assertLessEqual(sum(1 for i in tab if isinstance(i, str)), 4)     # four ribbon buttons, then More
 
 
+class AskTabTests(unittest.TestCase):
+    def test_ask_tab_shows_the_question_box(self):
+        from unittest import mock
+        s = {"host": "h", "profile": "p", "warehouse_id": "w", "genie_ok": True}
+        with mock.patch.object(m, "settings", lambda: s):
+            items = m.cmd_section({}, {"section": "ask"})["panel"]["items"]
+        self.assertTrue(items["askform"]["visible"])
+        self.assertTrue(items["askform"]["fields"])
+        self.assertTrue(items["ask"]["visible"])
+
+    def test_change_connection_shows_the_dropdowns(self):
+        from unittest import mock
+        s = {"host": "h", "profile": "p", "warehouse_id": "w", "warehouses": {"profile": "p", "list": [
+            {"id": "w", "name": "demo", "state": "RUNNING", "type": "PRO", "label": "demo"}]}}
+        with mock.patch.object(m, "settings", lambda: s), mock.patch.object(m, "profile_options", lambda: [{"id": "p", "label": "p"}]), \
+                mock.patch.object(m, "cli_profiles", lambda: [("p", "h")]):
+            try:
+                items = m.cmd_change_connection({}, {"section": "map"})["panel"]["items"]
+            finally:
+                m.EDIT["conn"] = False
+        self.assertTrue(items["warehouse"]["visible"])
+        self.assertTrue(items["profile"]["visible"])
+        self.assertTrue(items["connect"]["visible"])
+        self.assertFalse(items["tables"]["visible"])
+
+
 if __name__ == "__main__":
     unittest.main()

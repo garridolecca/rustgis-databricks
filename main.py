@@ -1362,7 +1362,7 @@ def trusted_source(src):
     src = str(src or "")
     if re.fullmatch(QUOTED_TABLE, src):
         return True
-    m = re.fullmatch(r"\(SELECT \* FROM (" + QUOTED_TABLE + r") WHERE (.+)\n\)", src, re.S)
+    m = re.fullmatch(r"\(SELECT \* FROM (" + QUOTED_TABLE + r") WHERE (.+)\n\)", src, re.S)  # nosec B608 - a regex that recognises SQL, not a query
     if not m:
         return False
     try:
@@ -2493,32 +2493,32 @@ def cmd_panel_state(p, pv):
                    "catalog": {"options": [{"id": c, "label": c} for c in s.get("catalogs") or []]}},
                   genie_items())
     if FEATURE["text"]:
-        items["feature"] = {"text": FEATURE["text"]}
+        items["feature"] = {**items.get("feature", {}), "text": FEATURE["text"]}
     values = {}
     if prof:
         values["profile"] = prof
         try:
             lst = warehouses_for(prof, s)
-            items["warehouse"] = {"options": warehouse_options(lst)}
+            items["warehouse"] = {**items.get("warehouse", {}), "options": warehouse_options(lst)}
             wid = pv.get("warehouse") if pv.get("warehouse") in [w["id"] for w in lst] else default_warehouse(s, lst)
             if wid:
                 values["warehouse"] = wid
         except Exception as e:
-            items["warehouse"] = {"options": []}
-            items["result"] = {"text": f"Couldn't list the warehouses of {prof}: {str(e).splitlines()[0][:200]}. "
+            items["warehouse"] = {**items.get("warehouse", {}), "options": []}
+            items["result"] = {**items.get("result", {}), "text": f"Couldn't list the warehouses of {prof}: {str(e).splitlines()[0][:200]}. "
                                        f"Sign in with: databricks auth login --profile {prof}"}
     tree = s.get("tree") or (cached_tree(s, s["catalog"]) if s.get("catalog") else None)
     if s.get("catalog") and tree is None and s.get("host") and CONN.get("profile"):
         start_meta(s["catalog"], want_catalogs=False)      # never block the panel on the ~20 s scan
     if meta_running():
         j = META["job"]
-        items["selected"] = {"text": ("Pick a table above." if tree
+        items["selected"] = {**items.get("selected", {}), "text": ("Pick a table above." if tree
                                       else f"Looking for tables with a map column in {j.catalog}… {time.time() - j.t0:.0f} s "
                                            "(only the first time)")}
     elif META.get("note"):
-        items["result"] = {"text": META["note"]}
+        items["result"] = {**items.get("result", {}), "text": META["note"]}
     if tree is not None:
-        items["tables"] = {"nodes": tree}
+        items["tables"] = {**items.get("tables", {}), "nodes": tree}
     if s.get("catalog"):
         values["catalog"] = s["catalog"]
     if connected(s):
@@ -2560,7 +2560,7 @@ def cmd_section(p, pv):
     s = settings()
     items = merge(visibility(section, None, s, pv), genie_items())
     if section == "ask":
-        items["askform"] = {"fields": form_fields(s)["askform"]}
+        items = merge(items, {"askform": {"fields": form_fields(s)["askform"]}})   # merge: keep its visibility
     return {"panel": {"items": items}}
 
 
@@ -3397,9 +3397,7 @@ def cmd_lakebase_add(p, pv):
     conn, d = _lakebase(p)
     try:
         info = lakebase.table_info(conn, table, p.get("geometry"))
-        where = (p.get("where") or "").strip() or None
-        if where and re.search(r";|--|/\*", where):
-            raise RuntimeError("The where is one SQL condition.")
+        where = _filter({"filter": p.get("where")}, {}) if (p.get("where") or "").strip() else None   # same check as filters
         limit = max(1, min(int(p.get("limit") or 50_000), MAX_ROWS))
         feats = lakebase.fetch(conn, info, where, limit)
     finally:
