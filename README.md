@@ -34,28 +34,32 @@ It is the RustGIS counterpart to the
 
 ## What you get
 
-### The Databricks panel
+### The Databricks tab and panel
 
-**Plugins → Databricks** opens a pane on the right of the map, with four tabs: **Tables · SQL · Genie · Explain**.
+The plugin has its own **Databricks** ribbon tab with four buttons: **Databricks** (opens the panel), **Add to Map**,
+**Ask** and **Refresh**. Everything else (SQL, vector tiles, a box, Explain, sharing, Lakebase editing) is in its
+**More** menu, and every command is also in Command Search.
 
-**Tables**
+The panel shows only what the step needs:
 
-| In the panel | What it does |
-|---|---|
-| **Connection** | The workspace and user you're signed in as. |
-| **CLI profile** and **SQL warehouse** dropdowns + **Connect** | The profiles come from `~/.databrickscfg`. Choosing one lists its warehouses, running ones first, with their state. **Connect** starts a stopped warehouse and shows its progress ("starting… 12 s"), then loads the catalogs you can see. |
-| **Catalog** dropdown | Choosing a catalog lists its spatial tables. |
-| **Spatial tables** tree (searchable) | Every table with a `GEOMETRY` or `GEOGRAPHY` column, grouped by schema, with its geometry columns. Type to filter. |
-| **Follow the map** (default) / **Load once** tabs | How **Add to map** loads the selected table. |
-| **Add to map** | *Follow the map:* a **dynamic layer** that refreshes itself as you pan and zoom. *Load once:* the whole table, or **only the current view**. |
-| **Options** (row limit per view, H3 density, geometry column) | Applies in both modes. The default limit is 10,000 rows per view. |
-| **Add table inside a box…** | *Load once:* drag a box on the map; only the rows inside it are fetched. |
-| **Refresh now** / **Refresh layers** / **Stop dynamic layers** | Refresh dynamic layers straight away; re-query the layers chosen in the Layers list (or all Databricks layers) in place, keeping their styling; or stop following (the layers stay). |
-| **Last result** | How many features came back, and how long it took. |
+1. **The first time:** pick your workspace (a Databricks CLI profile from `~/.databrickscfg`) and a SQL warehouse,
+   then **Connect**. From then on it's one line, *● Connected · profile · warehouse*, with **Change connection**.
+2. **Map data:** choose a catalog, find a table in the searchable tree, and click **Add to map**. The plugin picks
+   how, and tells you in plain words:
+   - a table of up to 5,000 rows comes in **whole**, styled by its main measure;
+   - a bigger **point** table becomes a **live layer**: it loads only what's in view and updates as you move the map,
+     showing density cells when the view holds more rows than the limit;
+   - a big **line or polygon** table (up to a million features) comes in as **vector tiles**, fast at every zoom.
+   
+   **More options** reveals a filter (*Only rows where…*), a date column for the time slider, a layer name, the row
+   limit and the map column. **Write SQL instead** swaps the table finder for a `SELECT` box.
+3. **Ask:** type a question and choose what it's **about**: *the selected table* (Genie), *all my data* (Genie One
+   finds the tables) or *this map* (a model in your workspace explains it). Answers that have locations are mapped.
+   **Cancel**, **follow-up ideas** and **Save answer as a view** appear when they apply.
 
-**SQL:** type any `SELECT` (or `WITH … SELECT`) and click **Run SQL as a layer**: H3 aggregates, spatial joins, buffers, views. A result without geometry (a summary, a ranking) comes in as a standalone table.
+Select a feature of a live layer and its full row from Databricks shows under **Selected feature**.
 
-**Saved projects:** Databricks layers are GeoPackages in a cache folder (`~/Library/Caches/rustgis-databricks` on macOS, `~/.cache/…` on Linux, `%LOCALAPPDATA%\…` on Windows), and the plugin remembers each one's Databricks source. Reopen a saved project and its dynamic layers follow the map again; **Refresh layers** brings Load-once layers up to date. Packaging a project (`project.package`) carries the last snapshot of each layer.
+**Saved projects:** Databricks layers are GeoPackages in a cache folder (`~/Library/Caches/rustgis-databricks` on macOS, `~/.cache/…` on Linux, `%LOCALAPPDATA%\…` on Windows), and the plugin remembers each one's Databricks source. Reopen a saved project and its dynamic layers follow the map again; **Refresh** brings the other layers up to date. Packaging a project (`project.package`) carries the last snapshot of each layer.
 
 **Explain:** see [Explain this Map](#explain-this-map).
 

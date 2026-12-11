@@ -28,6 +28,8 @@ e.g. "Stores 2") and row counts. Use that exact name in any later `layer.*` comm
 
 | The user wants | Command |
 |---|---|
+| Put a table on the map (the usual case) | `add` `{"table": "cat.sch.tbl"}`: the plugin picks a full copy (≤ 5,000 rows), a live layer (big point tables) or vector tiles (big lines/polygons), and says which |
+| Ask anything | `ask` `{"question": "...", "about": "table"\|"workspace"\|"map", "table"?: "...", "wait": true}` |
 | A table that may be big, to explore by panning | `add-table` `{"table": "cat.sch.tbl"}` (dynamic: queries only the view; over the row limit it shows H3 density) |
 | A fixed snapshot of a table | `add-table` `{"table": "...", "mode": "fixed"}` |
 | Just one area | `add-in-box` `{"table": "...", "bbox": [west, south, east, north]}` |

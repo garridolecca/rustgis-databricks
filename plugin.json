@@ -24,6 +24,57 @@
   ],
   "commands": [
     {
+      "id": "add",
+      "label": "Add to Map",
+      "icon": "add_layer",
+      "timeout": 1800,
+      "help": "Add the selected table to the map. The plugin picks the best way: a full copy for small tables, a live layer that follows the map for big point tables, vector tiles for big line and polygon tables.",
+      "params": "{\"table\"?: \"catalog.schema.table\", \"sql\"?: \"SELECT …\" (with Write SQL), \"filter\"?, \"time\"?, \"limit\"?, \"name\"?} (or the panel's selection)"
+    },
+    {
+      "id": "ask",
+      "label": "Ask",
+      "icon": "assistant",
+      "timeout": 900,
+      "help": "Ask about the selected table (Genie), all your data (Genie One), or what the map shows (a model in your workspace).",
+      "params": "{\"question\": \"…\", \"about\"?: \"table\"|\"workspace\"|\"map\", \"wait\"?: true}"
+    },
+    {
+      "id": "ask-dialog",
+      "label": "Ask",
+      "icon": "assistant",
+      "timeout": 900,
+      "help": "Ask a question about your Databricks data or the map.",
+      "params": "{\"question\": \"…\", \"about\"?: \"The selected table\"|\"All my data\"|\"This map\"}",
+      "form": [
+        {
+          "name": "question",
+          "label": "Question",
+          "kind": "text",
+          "required": true
+        },
+        {
+          "name": "about",
+          "label": "About",
+          "kind": "choice",
+          "choices": [
+            "The selected table",
+            "All my data",
+            "This map"
+          ],
+          "default": "The selected table"
+        }
+      ]
+    },
+    {
+      "id": "change-connection",
+      "label": "Change\nConnection",
+      "icon": "database",
+      "timeout": 60,
+      "help": "Pick another workspace or SQL warehouse.",
+      "params": "{}"
+    },
+    {
       "id": "connect",
       "label": "Connect",
       "icon": "database",
@@ -56,7 +107,7 @@
     },
     {
       "id": "add-table",
-      "label": "Add\nTable",
+      "label": "Add Table\n(advanced)",
       "icon": "add_layer",
       "help": "Add the selected table: once with your parameters, or as a dynamic layer that follows the map.",
       "params": "{\"table\": \"catalog.schema.table\", \"mode\"?: \"fixed\"|\"dynamic\", \"geometry\"?: \"column\", \"limit\"?: 10000, \"h3\"?: true, \"name\"?: \"layer name\", \"in_view\"?: false}",
@@ -88,7 +139,7 @@
     },
     {
       "id": "refresh-layers",
-      "label": "Refresh\nLayers",
+      "label": "Refresh",
       "icon": "refresh",
       "help": "Re-query Databricks layers from the warehouse, in place (styling kept): the layers chosen in the Layers list, or all of them.",
       "params": "{\"layers\"?: [\"layer name\"]}",
@@ -235,58 +286,45 @@
   "panel": {
     "title": "Databricks",
     "icon": "database",
-    "help": "Browse Unity Catalog, load spatial tables (once or following the map), run SQL, ask Genie, and explain the map.",
+    "help": "Map Unity Catalog tables, ask questions about your data, all from your Databricks workspace.",
     "state": "panel-state",
     "items": [
       {
         "kind": "tabs",
         "id": "section",
         "command": "section",
-        "default": "tables",
         "options": [
           {
-            "id": "tables",
-            "label": "Tables"
+            "id": "map",
+            "label": "Map data"
           },
           {
-            "id": "sql",
-            "label": "SQL"
-          },
-          {
-            "id": "genie",
-            "label": "Genie"
-          },
-          {
-            "id": "explain",
-            "label": "Explain"
+            "id": "ask",
+            "label": "Ask"
           }
         ]
       },
       {
         "kind": "text",
         "id": "status",
-        "label": "Connection",
-        "text": "Not connected. Choose a Databricks CLI profile and a SQL warehouse, then Connect."
+        "label": "Databricks"
       },
       {
-        "kind": "text",
-        "id": "result",
-        "label": "Last result",
-        "text": "—"
+        "kind": "button",
+        "command": "change-connection",
+        "label": "Change connection"
       },
       {
         "kind": "choice",
         "id": "profile",
-        "label": "CLI profile",
-        "command": "pick-profile",
-        "help": "A profile in ~/.databrickscfg. Sign one in with: databricks auth login --profile <name>"
+        "label": "Workspace (Databricks CLI profile)",
+        "command": "pick-profile"
       },
       {
         "kind": "choice",
         "id": "warehouse",
         "label": "SQL warehouse",
-        "command": "pick-warehouse",
-        "help": "Running warehouses come first. A stopped one is started when you Connect."
+        "command": "pick-warehouse"
       },
       {
         "kind": "button",
@@ -294,47 +332,42 @@
         "label": "Connect"
       },
       {
+        "kind": "text",
+        "id": "result",
+        "label": "Last result"
+      },
+      {
         "kind": "choice",
         "id": "catalog",
         "label": "Catalog",
-        "command": "browse",
-        "help": "Choose a catalog to list its spatial tables."
+        "command": "browse"
       },
       {
         "kind": "tree",
         "id": "tables",
-        "label": "Spatial tables (GEOMETRY / GEOGRAPHY)",
+        "label": "Find a table",
         "search": true,
-        "command": "select-table"
+        "command": "select-table",
+        "help": "Tables with a map (GEOMETRY / GEOGRAPHY) column. Type to search."
       },
       {
         "kind": "text",
         "id": "selected",
-        "label": "Selected table",
-        "text": "Choose a table in the tree."
+        "label": "Selected"
       },
       {
-        "kind": "tabs",
-        "id": "mode",
-        "command": "mode",
-        "default": "dynamic",
-        "help": "Follow the map (default): the layer refreshes itself as you pan and zoom. Load once: a one-time load.",
-        "options": [
-          {
-            "id": "dynamic",
-            "label": "Follow the map"
-          },
-          {
-            "id": "fixed",
-            "label": "Load once"
-          }
-        ]
+        "kind": "checkbox",
+        "id": "more",
+        "label": "More options",
+        "default": false,
+        "command": "panel-state"
       },
       {
-        "kind": "text",
-        "id": "modehelp",
-        "label": "How it loads",
-        "text": "Add table makes a dynamic layer: pan or zoom and it refreshes by itself, querying only what's in view."
+        "kind": "checkbox",
+        "id": "sqlmode",
+        "label": "Write SQL instead",
+        "default": false,
+        "command": "panel-state"
       },
       {
         "kind": "form",
@@ -342,77 +375,39 @@
         "label": "Options"
       },
       {
+        "kind": "form",
+        "id": "sqlform",
+        "label": "SQL"
+      },
+      {
         "kind": "button",
-        "command": "add-table",
+        "command": "add",
         "label": "Add to map"
-      },
-      {
-        "kind": "button",
-        "command": "add-tiles",
-        "label": "Add as vector tiles"
-      },
-      {
-        "kind": "pick",
-        "id": "area",
-        "label": "Add table inside a box…",
-        "shape": "box",
-        "command": "add-in-box"
-      },
-      {
-        "kind": "button",
-        "command": "refresh-layers",
-        "label": "Refresh all Databricks layers",
-        "help": "Re-query every Databricks layer in place (styling kept), or only the ones chosen in the Layers list."
-      },
-      {
-        "kind": "button",
-        "command": "stop-live",
-        "label": "Stop following the map"
       },
       {
         "kind": "text",
         "id": "feature",
-        "label": "Selected feature (full row from Databricks)"
+        "label": "Selected feature"
       },
       {
         "kind": "form",
-        "id": "sqlform",
-        "label": "SQL layer"
+        "id": "askform",
+        "label": "Question"
       },
       {
         "kind": "button",
-        "command": "sql-layer",
-        "label": "Run SQL as a layer"
-      },
-      {
-        "kind": "form",
-        "id": "genieform",
-        "label": "Genie",
-        "help": "Needs Genie (AI/BI) in your Databricks workspace. Greyed out when your account doesn't have it."
-      },
-      {
-        "kind": "button",
-        "command": "ask-genie",
-        "label": "Ask Genie",
-        "help": "Needs Genie (AI/BI) in your Databricks workspace. Greyed out when your account doesn't have it."
+        "command": "ask",
+        "label": "Ask"
       },
       {
         "kind": "button",
         "command": "genie-cancel",
-        "label": "Cancel Genie",
-        "help": "Stop the question Genie is working on."
-      },
-      {
-        "kind": "button",
-        "command": "genie-new",
-        "label": "New conversation",
-        "help": "Needs Genie (AI/BI) in your Databricks workspace. Greyed out when your account doesn't have it."
+        "label": "Cancel"
       },
       {
         "kind": "text",
         "id": "genie-answer",
-        "label": "Genie's answer",
-        "text": "—"
+        "label": "Answer"
       },
       {
         "kind": "choice",
@@ -429,33 +424,60 @@
         "kind": "button",
         "command": "save-genie-view",
         "label": "Save answer as a view"
-      },
-      {
-        "kind": "form",
-        "id": "explainform",
-        "label": "Explain this Map",
-        "help": "Sends a picture of the map and its layers to a model on your Databricks workspace (Foundation Model APIs)."
-      },
-      {
-        "kind": "button",
-        "command": "explain",
-        "label": "Explain this map"
-      },
-      {
-        "kind": "button",
-        "command": "explain-cancel",
-        "label": "Cancel explanation"
-      },
-      {
-        "kind": "text",
-        "id": "explain-answer",
-        "label": "Explanation",
-        "text": "—"
       }
     ]
   },
   "session": true,
   "skills": [
     "databricks-map"
-  ]
+  ],
+  "tab": {
+    "label": "Databricks",
+    "groups": [
+      {
+        "label": "Databricks",
+        "items": [
+          "panel",
+          "add",
+          "ask-dialog",
+          "refresh-layers"
+        ]
+      },
+      {
+        "label": "More",
+        "items": [
+          {
+            "menu": "More",
+            "icon": "more",
+            "help": "SQL, vector tiles, sharing, Lakebase editing and other tools.",
+            "items": [
+              "sql-layer",
+              "add-tiles",
+              "add-in-box",
+              "explain",
+              "save-genie-view",
+              "genie-new",
+              "stop-live",
+              {
+                "menu": "Share",
+                "items": [
+                  "share-sources",
+                  "open-shared"
+                ]
+              },
+              {
+                "menu": "Lakebase (edit data)",
+                "items": [
+                  "lakebase-connect",
+                  "lakebase-add",
+                  "lakebase-save"
+                ]
+              },
+              "change-connection"
+            ]
+          }
+        ]
+      }
+    ]
+  }
 }

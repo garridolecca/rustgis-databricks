@@ -184,10 +184,38 @@ def save_settings(values):
 _cfg_cache = {}
 
 
+CLI_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin", "~/bin", "/usr/bin", "/snap/bin",
+            "~/AppData/Local/Microsoft/WinGet/Links", "~/AppData/Local/Programs/databricks", "C:/Program Files/Databricks CLI"]
+
+
+def find_databricks_cli():
+    """Make the Databricks CLI findable. Apps started from the Dock, Finder or Start menu get a short PATH without
+    Homebrew's or the user's folders, and OAuth profiles (auth_type databricks-cli) sign in by running the CLI."""
+    import shutil
+    if shutil.which("databricks"):
+        return shutil.which("databricks")
+    for d in CLI_DIRS:
+        d = os.path.expanduser(d)
+        for exe in ("databricks", "databricks.exe"):
+            if os.path.isfile(os.path.join(d, exe)):
+                os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+                return os.path.join(d, exe)
+    return None
+
+
 def sdk_config(profile):
     from databricks.sdk.core import Config
     if profile not in _cfg_cache:
-        _cfg_cache[profile] = Config(profile=profile)
+        cli = find_databricks_cli()
+        try:
+            _cfg_cache[profile] = Config(profile=profile)
+        except Exception as e:
+            msg = str(e).split(" Config:")[0].split(". Config:")[0][:200]
+            raise RuntimeError(
+                f"Couldn't sign in with the profile '{profile}'. In a terminal, run: databricks auth login --profile {profile}"
+                + ("" if cli else " (the Databricks CLI wasn't found either: install it from "
+                                  "https://docs.databricks.com/dev-tools/cli/install.html)")
+                + f". Details: {msg}") from None
     return _cfg_cache[profile]
 
 
@@ -2104,50 +2132,74 @@ def finish_explain(job):
     return EXPLAIN["text"][:200]
 
 
-def explain_items():
-    j = EXPLAIN["job"]
-    if j is not None and not j.applied:
-        return {"explain-answer": {"text": j.progress_text()[:3990]}, "explain-cancel": {"enabled": True}}
-    return {"explain-answer": {"text": (EXPLAIN["text"] or "—")[:3990]}, "explain-cancel": {"enabled": False}}
-
-
 # ---------------------------------------------------------------------------- panel helpers
-SECTIONS = {"tables": ["status", "result", "profile", "warehouse", "connect", "catalog", "tables", "selected", "mode", "modehelp", "opts",
-                       "add-table", "add-tiles", "area", "refresh-layers", "stop-live", "feature"],
-            "sql": ["status", "result", "sqlform", "sql-layer", "add-tiles"],
-            "genie": ["status", "result", "selected", "genieform", "ask-genie", "genie-cancel", "genie-new", "genie-answer", "followups",
-                      "genie-follow", "save-genie-view"],
-            "explain": ["status", "explainform", "explain", "explain-cancel", "explain-answer"]}
-ALL_ITEMS = sorted({i for v in SECTIONS.values() for i in v})
-MODE_HELP = {
-    "dynamic": "Add table makes a dynamic layer: pan or zoom and it refreshes by itself, querying only what's in view "
-               "(up to the row limit), so you never pull more than you see.",
-    "fixed": "Load once: Add table loads the table one time, whole or only the current view, or draw a box to load just that area.",
-}
+PANEL_ITEMS = ["section", "status", "change-connection", "profile", "warehouse", "connect", "result", "catalog", "tables",
+               "selected", "more", "sqlmode", "opts", "sqlform", "add", "feature", "askform", "ask", "genie-cancel",
+               "genie-answer", "followups", "genie-follow", "save-genie-view"]
+ALL_ITEMS = PANEL_ITEMS
+LEGACY_ITEMS = {"explain-answer": "genie-answer", "explain-cancel": "genie-cancel"}
+EDIT = {"conn": False}       # the user asked to pick another workspace or warehouse
+ASK = {"last": "genie"}      # what the Ask tab shows: Genie's answer or the map explanation
+ABOUT = {"The selected table": "table", "All my data": "workspace", "This map": "map"}
+NO_GENIE = ("Genie isn't available for this account or workspace. You can still ask about the map. Ask your "
+            "Databricks admin to enable Genie (AI/BI) for questions about your data.")
 
 
-GENIE_ITEMS = ("genieform", "ask-genie", "genie-new", "followups", "genie-follow", "save-genie-view")
-NO_GENIE = ("Genie isn't available for this account or workspace, so these options are greyed out. Ask your Databricks "
-            "admin to enable Genie (AI/BI) and grant you access, then Connect again.")
+def tab_of(section):
+    return "ask" if section in ("ask", "genie", "explain") else "map"
 
 
-def visibility(section, mode, s=None):
-    vis = {i: {"visible": i in SECTIONS.get(section, SECTIONS["tables"])} for i in ALL_ITEMS}
-    ok = (s or {}).get("genie_ok")
-    for i in GENIE_ITEMS:
-        vis[i]["enabled"] = bool(ok)
-    vis["ask-genie"]["label"] = "Ask Genie" if ok else "Ask Genie (needs Genie)"
-    vis["genie-cancel"]["visible"] = section == "genie" and genie_running()     # only while something can be cancelled
+def connected(s):
+    return bool((s or {}).get("host") and s.get("profile") and s.get("warehouse_id")) and not EDIT["conn"]
+
+
+def explain_running():
     j = EXPLAIN["job"]
-    vis["explain-cancel"]["visible"] = section == "explain" and j is not None and not j.done
-    if section == "genie" and not ok:
-        vis["genie-answer"] = {"visible": True, "text": NO_GENIE if (s or {}).get("host") else "Connect first; Genie options turn on when your account has Genie."}
-    if section == "tables":
-        dyn = mode == "dynamic"
-        vis["area"]["visible"] = not dyn
-        vis["stop-live"]["visible"] = dyn and bool(LIVE)
-        vis["add-table"]["label"] = "Add to map" if dyn else "Load once"
+    return j is not None and not j.done
+
+
+def visibility(section, mode=None, s=None, pv=None):
+    """Only what the current step needs. Not connected: the connection controls. Connected: the tab's controls, with
+    options, SQL, cancel, follow-ups and the selected feature appearing only when they apply."""
+    s, pv = s or {}, pv or {}
+    show = {"status", "result"}
+    if not connected(s):
+        show |= {"profile", "warehouse", "connect"}
+    else:
+        show |= {"section", "change-connection"}
+        if tab_of(section) == "map":
+            sql = bool(pv.get("sqlmode"))
+            show |= {"more", "sqlmode", "add"} | ({"sqlform"} if sql else {"catalog", "tables", "selected"})
+            if pv.get("more"):
+                show.add("opts")
+            if FEATURE["text"] and not sql:
+                show.add("feature")
+        else:
+            show |= {"askform", "ask", "genie-answer"}
+            if genie_running() or explain_running():
+                show.add("genie-cancel")
+            if ASK["last"] == "genie" and GENIE["follow"]:
+                show |= {"followups", "genie-follow"}
+            j = GENIE["job"]
+            if ASK["last"] == "genie" and j is not None and j.done and j.error is None and (j.out or {}).get("sql"):
+                show.add("save-genie-view")
+    vis = {i: {"visible": i in show} for i in PANEL_ITEMS}
+    vis["add"]["label"] = "Run SQL and add to map" if pv.get("sqlmode") else "Add to map"
     return vis
+
+
+def clean_panel(out):
+    """Keep a command's panel answer to the items this panel has (older code paths still name a few retired ones)."""
+    panel = out.get("panel") if isinstance(out, dict) else None
+    if not isinstance(panel, dict) or not isinstance(panel.get("items"), dict):
+        return out
+    items = {}
+    for k, v in panel["items"].items():
+        k = LEGACY_ITEMS.get(k, k)
+        if k in PANEL_ITEMS:
+            items[k] = {**items.get(k, {}), **(v or {})}
+    panel["items"] = items
+    return out
 
 
 def merge(*dicts):
@@ -2160,51 +2212,40 @@ def merge(*dicts):
 
 
 def form_fields(s):
+    about = (["The selected table"] if s.get("genie_ok") else []) + (["All my data"] if s.get("genie1_ok") else []) + ["This map"]
     return {
-        "opts": [{"id": "limit", "kind": "number", "integer": True, "label": "Row limit (per view)", "default": s.get("limit", DEFAULT_LIMIT),
-                  "help": "Dynamic layers fetch at most this many rows for the view; zoom in for more detail."},
-                 {"id": "h3", "kind": "checkbox", "label": "Show density cells over the row limit", "default": s.get("h3", True),
-                  "help": "Over the row limit, a dynamic layer shows rows counted per H3 cell (sized to the zoom); zoom in for the rows."},
-                 {"id": "geometry", "kind": "text", "label": "Geometry column", "default": "",
-                  "help": "Leave empty to use the table's first GEOMETRY / GEOGRAPHY column."},
+        "opts": [{"id": "filter", "kind": "text", "label": "Only rows where (optional)", "default": "",
+                  "help": "A SQL condition, run in Databricks, e.g. road_class = 'primary' AND speed_kph > 50."},
+                 {"id": "time", "kind": "text", "label": "Date column for the time slider (optional)", "default": "",
+                  "help": "A DATE or TIMESTAMP column, or 'auto' for the first one."},
                  {"id": "name", "kind": "text", "label": "Layer name (optional)", "default": "",
                   "help": "Leave empty to name the layer after the table."},
-                 {"id": "in_view", "kind": "checkbox", "label": "Load once: only the current view", "default": False,
-                  "help": "With 'Load once', fetch only the rows in the map view (ST_INTERSECTS in the warehouse)."},
-                 {"id": "filter", "kind": "text", "label": "Filter (SQL condition, optional)", "default": "",
-                  "help": "Only rows that match, run in the warehouse, e.g. road_class = 'primary' AND speed_kph > 50."},
-                 {"id": "time", "kind": "text", "label": "Time column (optional)", "default": "",
-                  "help": "A DATE / TIMESTAMP column to put the layer on RustGIS's time slider; 'auto' picks the first one."}],
-        "explainform": [{"id": "model", "kind": "select", "label": "Model", "required": True,
-                         "choices": s.get("models") or [DEFAULT_MODEL], "default": (s.get("models") or [DEFAULT_MODEL])[0],
-                         "help": "An image-capable model your workspace serves through Unity Gateway (AI Gateway), e.g. system.ai.claude-sonnet-4-6."},
-                        {"id": "prompt", "kind": "select", "label": "Ask for", "required": True, "choices": list(PROMPTS),
-                         "default": list(PROMPTS)[0]},
-                        {"id": "question", "kind": "text", "label": "Your own question (optional)", "default": "",
-                         "help": "Replaces the preset, e.g. 'Which areas look underserved by stores?'"}],
+                 {"id": "limit", "kind": "number", "integer": True, "label": "Most rows at a time", "default": s.get("limit", DEFAULT_LIMIT),
+                  "help": "A live layer loads at most this many rows for the view (more: density cells); zoom in for detail."},
+                 {"id": "geometry", "kind": "text", "label": "Map column (optional)", "default": "",
+                  "help": "Leave empty to use the table's first GEOMETRY / GEOGRAPHY column."}],
         "sqlform": [{"id": "sql", "kind": "text", "label": "SELECT", "default": "",
-                     "help": "Any SELECT with a GEOMETRY / GEOGRAPHY column, e.g. ST_POINT(lon, lat) AS geom."},
+                     "help": "A SELECT with a GEOMETRY / GEOGRAPHY column (or WKT, or lon and lat), e.g. "
+                             "SELECT name, ST_POINT(lon, lat) AS geom FROM …"},
                     {"id": "name", "kind": "text", "label": "Layer name", "default": "Databricks SQL"}],
-        "genieform": [{"id": "scope", "kind": "select", "label": "Ask about", "required": True,
-                       "choices": list(SCOPES) if s.get("genie1_ok") else list(SCOPES)[:1], "default": list(SCOPES)[0],
-                       "help": "The selected table uses a Genie Agent made for it. The whole workspace uses Genie One, which finds the data itself."},
-                      {"id": "question", "kind": "text", "label": "Ask Genie", "default": "",
-                       "help": "A plain-English question about the selected table. Genie writes and runs the SQL; the result is mapped."},
-                      {"id": "related", "kind": "checkbox", "label": "Include the schema's other tables", "default": True,
-                       "help": "Lets Genie join the selected table with up to 9 other spatial tables in its schema."},
-                      {"id": "space", "kind": "text", "label": "Genie space ID (optional)", "default": "",
-                       "help": "Leave empty to use a space made for the selected table, or paste a curated space's ID."},
-                      {"id": "view", "kind": "text", "label": "Save the answer as (optional)", "default": "",
-                       "help": "catalog.schema.view_name for 'Save answer as a view'. Empty: rustgis_genie_<question> next to the table."}],
+        "askform": [{"id": "question", "kind": "text", "label": "Question", "default": "",
+                     "help": "In plain words, e.g. 'Which stores have the most loyal customers?' or 'What stands out?'"},
+                    {"id": "about", "kind": "select", "label": "About", "required": True, "choices": about,
+                     "default": about[0],
+                     "help": "The selected table (Genie), all your data (Genie One finds the tables), or what the map shows."}],
     }
 
 
 def status_text(s):
+    if connected(s):
+        lst = (s.get("warehouses") or {}).get("list") or []
+        w = next((x for x in lst if x.get("id") == s.get("warehouse_id")), {})
+        kind = " (Real-Time)" if w.get("type") == "REALTIME" else ""
+        return f"● Connected · {s.get('profile')} · {w.get('name') or s.get('warehouse_id')}{kind}\n{s.get('user', '')}"
     if s.get("host"):
-        genie = (("Genie and Genie One available" if s.get("genie1_ok") else "Genie available") if s.get("genie_ok")
-                 else "Genie not available")
-        return f"{s.get('user', '?')} on {s['host']}\nprofile {s.get('profile')} · warehouse {s.get('warehouse_id')} · {genie}"
-    return "Not connected. Choose a Databricks CLI profile and a SQL warehouse, then Connect."
+        return "Pick a workspace and a SQL warehouse, then Connect."
+    return ("Welcome! Pick your Databricks workspace (a profile of the Databricks CLI) and a SQL warehouse, then Connect. "
+            "It's quick, and next time the plugin remembers them.")
 
 
 def tree_nodes(rows):
@@ -2298,7 +2339,11 @@ class MetaJob:
                 self.catalogs = sorted(r[0] for r in cur.fetchall()
                                        if r[0] not in ("system", "__databricks_internal", "samples"))[:1000]
             if self.catalog:
-                self.nodes = list_spatial(self.catalog, quiet=True)
+                try:
+                    self.nodes = list_spatial(self.catalog, quiet=True)
+                except Exception:
+                    close_thread_conn()          # one retry on a fresh session (Real-Time, in Beta, sometimes drops one)
+                    self.nodes = list_spatial(self.catalog, quiet=True)
         except Exception as e:
             self.error = e
         finally:
@@ -2338,7 +2383,8 @@ def meta_tick():
     if j.key != (CONN.get("profile"), CONN.get("warehouse_id")):
         return                                  # connected elsewhere since: stale
     if j.error is not None:
-        note = f"Couldn't list {j.catalog or 'the catalogs'}: {str(j.error).splitlines()[0][:200]}"
+        note = (f"Couldn't list the tables of {j.catalog or 'the workspace'} just now (the warehouse said: "
+                f"{str(j.error).splitlines()[0][:160]}). Choose the catalog again to retry.")
         META.setdefault("failed", {})[j.key + (j.catalog,)] = time.time()
         if note != META.get("note"):             # the same error again: no new redraw (that would start another job)
             META["note"] = note
@@ -2417,32 +2463,35 @@ def warehouse_note(lst, wid):
 
 
 def genie_items():
-    """What the panel shows of Genie: a running job's steps, or the last answer."""
-    j = GENIE["job"]
+    """What the Ask tab shows: the running question's steps, or the last answer (Genie's or the map explanation)."""
     items = {}
-    if j is not None and not j.applied:
-        items["genie-answer"] = {"text": j.progress_text()[:3990]}
-    elif GENIE["text"] is not None:
-        items["genie-answer"] = {"text": GENIE["text"][:3990]}
+    if ASK["last"] == "explain":
+        j = EXPLAIN["job"]
+        text = j.progress_text() if j is not None and not j.applied else EXPLAIN["text"]
+    else:
+        j = GENIE["job"]
+        text = j.progress_text() if j is not None and not j.applied else GENIE["text"]
+    items["genie-answer"] = {"text": (text or "Ask a question above.")[:3990]}
     if GENIE["follow"] is not None:
         items["followups"] = {"options": [{"id": f"f{i}", "label": fq[:190]} for i, fq in enumerate(GENIE["follow"])]}
-    items["genie-cancel"] = {"enabled": genie_running()}
     return items
+
+
+def explain_items():
+    return genie_items() if ASK["last"] == "explain" else {}
 
 
 def cmd_panel_state(p, pv):
     s = settings()
     f = form_fields(s)
-    section, mode = pv.get("section") or "tables", pv.get("mode") or "dynamic"
+    section = pv.get("section") or "map"
     popts = profile_options()
     prof = pv.get("profile") if pv.get("profile") in [o["id"] for o in popts] else default_profile(s, popts)
-    items = merge(visibility(section, mode, s),
+    items = merge(visibility(section, None, s, pv),
                   {"status": {"text": status_text(s)}, "profile": {"options": popts}, "opts": {"fields": f["opts"]},
-                   "sqlform": {"fields": f["sqlform"]}, "genieform": {"fields": f["genieform"]},
-                   "explainform": {"fields": f["explainform"]},
-                   "catalog": {"options": [{"id": c, "label": c} for c in s.get("catalogs") or []]},
-                   "modehelp": {"text": MODE_HELP.get(mode, MODE_HELP["dynamic"]) + ("\n" + live_text() if mode == "dynamic" else "")}},
-                  genie_items(), explain_items())
+                   "sqlform": {"fields": f["sqlform"]}, "askform": {"fields": f["askform"]},
+                   "catalog": {"options": [{"id": c, "label": c} for c in s.get("catalogs") or []]}},
+                  genie_items())
     if FEATURE["text"]:
         items["feature"] = {"text": FEATURE["text"]}
     values = {}
@@ -2463,14 +2512,17 @@ def cmd_panel_state(p, pv):
         start_meta(s["catalog"], want_catalogs=False)      # never block the panel on the ~20 s scan
     if meta_running():
         j = META["job"]
-        items["selected"] = {"text": (f"Choose a table in the tree. Refreshing it… {time.time() - j.t0:.0f} s" if tree
-                                      else f"Finding spatial tables in {j.catalog}… {time.time() - j.t0:.0f} s")}
+        items["selected"] = {"text": ("Pick a table above." if tree
+                                      else f"Looking for tables with a map column in {j.catalog}… {time.time() - j.t0:.0f} s "
+                                           "(only the first time)")}
     elif META.get("note"):
         items["result"] = {"text": META["note"]}
     if tree is not None:
         items["tables"] = {"nodes": tree}
     if s.get("catalog"):
         values["catalog"] = s["catalog"]
+    if connected(s):
+        values["section"] = tab_of(section)
     out = {"panel": {"items": items}}
     if values:
         out["panel"]["values"] = values
@@ -2504,24 +2556,23 @@ def cmd_pick_warehouse(p, pv):
 
 
 def cmd_section(p, pv):
-    section = p.get("section") or pv.get("section") or "tables"
+    section = tab_of(p.get("section") or pv.get("section") or "map")
     s = settings()
-    items = merge(visibility(section, pv.get("mode") or "dynamic", s), genie_items(), explain_items())
-    if section == "explain" and s.get("profile"):
-        try:
-            if not (s.get("models") and s.get("models_key") == f"{s.get('profile')}:3"):
-                ensure_models(s)
-                items["explainform"] = {"fields": form_fields(s)["explainform"]}
-        except Exception as e:
-            items["explain-answer"] = {"text": f"Couldn't list the models: {str(e).splitlines()[0][:200]}"}
+    items = merge(visibility(section, None, s, pv), genie_items())
+    if section == "ask":
+        items["askform"] = {"fields": form_fields(s)["askform"]}
     return {"panel": {"items": items}}
 
 
 def cmd_mode(p, pv):
-    mode = p.get("mode") or pv.get("mode") or "dynamic"
-    items = merge(visibility(pv.get("section") or "tables", mode, settings()),
-                  {"modehelp": {"text": MODE_HELP.get(mode, MODE_HELP["dynamic"]) + ("\n" + live_text() if mode == "dynamic" else "")}})
-    return {"panel": {"items": items}}
+    return cmd_panel_state(p, pv)            # retired tab row (0.5): kept so old scripts don't fail
+
+
+def cmd_change_connection(p, pv):
+    EDIT["conn"] = True
+    out = cmd_panel_state(p, pv)
+    out["panel"]["items"]["result"] = {"text": "Pick a workspace and a SQL warehouse, then Connect."}
+    return out
 
 
 def cmd_connect(p, pv):
@@ -2561,6 +2612,7 @@ def cmd_connect(p, pv):
         except Exception:
             whs = None
     rt = is_real_time(whs, wh)
+    EDIT["conn"] = False
     CONN.update(profile=profile, warehouse_id=wh, rt=rt)
     SCHEMA.clear()
     TIMES.clear()
@@ -2620,7 +2672,10 @@ def cmd_connect(p, pv):
              "profile": {"options": profile_options()}}
     if whs is not None:
         items["warehouse"] = {"options": warehouse_options(whs)}
-    items = merge({k: v for k, v in visibility(pv.get("section") or "tables", pv.get("mode") or "dynamic", s).items() if k in GENIE_ITEMS}, items)
+    s.update(warehouses={"profile": profile, "list": whs or []}, warehouse_id=wh, profile=profile)
+    items = merge(visibility(pv.get("section") or "map", None, s, pv), items,
+                  {"status": {"text": status_text(s)}, "askform": {"fields": form_fields(s)["askform"]}})
+    values["section"] = tab_of(pv.get("section") or "map")
     return answer(report, items, values)
 
 
@@ -2656,9 +2711,9 @@ def cmd_select_table(p, pv):
     if t.startswith("schema:") or t.count(".") != 2:
         return {"panel": {"items": {"selected": {"text": "Choose a table (not a schema) in the tree."}}}}
     s = settings()
-    known = any(k.startswith(t + "+") or k == t for k in (s.get("genie_spaces") or {}))
-    hint = " · Genie space ready" if known else " · Genie: a space is made on your first question"
-    return {"panel": {"items": {"selected": {"text": t + hint}}}}
+    cols = next((c["label"].split("  ·  ", 1)[-1] for b in (s.get("tree") or []) for c in b.get("children") or [] if c.get("id") == t), "")
+    return {"panel": {"items": {"selected": {"text": t.split(".")[-1] + (f"  ·  map column {cols}" if cols else "")
+                                                     + f"\n{t}"}}}}
 
 
 def _limit(p, pv):
@@ -2756,18 +2811,71 @@ def time_tick():
             pass
 
 
+SMALL_TABLE = 5_000         # "Add to map": up to this many rows, a full copy (complete, styled, simplest)
+TILE_MAX = 1_000_000        # big lines / polygons up to this many: vector tiles; beyond, a live layer
+
+
+def choose_mode(src, geom):
+    """How "Add to map" brings a table in: (mode, rows, kind) with mode "fixed" (a full copy), "dynamic" (a live layer
+    that loads only the view) or "tiles" (vector tiles). Two quick queries: the row count and one geometry's type."""
+    conn, _ = current()
+    cur = conn.cursor()
+    cols, gcol, expr, _, point_fast = plan(cur, src, geom)
+    execute(cur, f"SELECT count(*) FROM {src} AS src")  # nosec B608 - src is a quoted table or the checked filter form
+    rows = int(cur.fetchone()[0] or 0)
+    kind = "points" if point_fast else None
+    if kind is None:
+        try:
+            execute(cur, f"SELECT ST_GEOMETRYTYPE({expr}) FROM {src} AS src WHERE {expr} IS NOT NULL LIMIT 1")  # nosec B608
+            r = cur.fetchone()
+            t = str(r[0] if r else "").upper()
+            kind = "points" if "POINT" in t else "lines" if "LINE" in t else "polygons" if t else "points"
+        except Exception:
+            kind = "points"
+    if rows <= SMALL_TABLE:
+        return "fixed", rows, kind
+    if kind == "points" or rows > TILE_MAX:
+        return "dynamic", rows, kind
+    return "tiles", rows, kind
+
+
 def cmd_add_table(p, pv):
     t = _table(p, pv)
     flt, want_time = _filter(p, pv), _time(p, pv)
     src = source_for(t, flt)
     mode = p.get("mode") or pv.get("mode") or "dynamic"
+    if mode == "auto":
+        progress("Looking at the table…")
+        mode, rows, kind = choose_mode(src, _geom(p, pv))
+        if mode == "tiles":
+            name = unique_name((_name(p, pv) or t.split(".")[-1])[:120])
+            report, info = build_tiles(src, _geom(p, pv), name, TILE_LIMIT, t)
+            out = answer(f"Added '{name}': all {info['features']:,} {kind} as vector tiles, so it stays fast at every zoom "
+                         f"(query {report.split('(query ')[-1].split(' s,')[0]} s).")
+            out.update(layer=name, mode="tiles", rows=rows)
+            return out
+        if mode == "fixed":
+            name = _name(p, pv) or t.split(".")[-1]
+            report, _, name = load(src, _geom(p, pv), name, max(rows, 1), None, label=t, zoom=True, time_want=want_time)
+            out = answer(f"Added all {rows:,} rows of {t.split('.')[-1]}. " + report.split(":", 1)[-1].strip().split(". ", 1)[-1])
+            out.update(layer=name, mode="fixed", rows=rows)
+            return out
+        h3 = _h3(p, pv)
+        name, L = start_live(t, _geom(p, pv), _limit(p, pv), h3, name=_name(p, pv) or t.split(".")[-1], source=src,
+                             time_want=want_time)
+        shown = (f"{L['count']:,} in view" if L["kind"] != "h3" else
+                 f"more than {L['limit']:,} rows in view, so it shows density cells; zoom in for the points")
+        out = answer(f"Added '{name}' as a live layer ({rows:,} rows in all): it loads only what's in view and updates "
+                     f"as you move the map. Now: {shown}." + bind_time(name, L.get("time"), retry=True))
+        out.update(layer=name, mode="dynamic", rows=rows, kind=L["kind"], count=L["count"])
+        return out
     if mode == "dynamic" or p.get("dynamic"):
         h3 = _h3(p, pv)
         save_settings({"h3": h3})
         name, L = start_live(t, _geom(p, pv), _limit(p, pv), h3, name=_name(p, pv), source=src, time_want=want_time)
         msg = (f"Dynamic layer '{name}' ({L['secs']:.1f} s)" + (f", filtered by {flt}" if flt else "") + ". "
                + view_note(name, L) + ". It refreshes as you pan and zoom." + bind_time(name, L.get("time"), retry=True))
-        out = answer(msg, {"modehelp": {"text": MODE_HELP["dynamic"] + "\n" + live_text()}})
+        out = answer(msg)
         out["layer"], out["kind"], out["count"] = name, L["kind"], L["count"]
         if L["kind"] == "h3":
             out["density"], out["cells"], out["resolution"] = L["dens"], L["dens_n"], L["res"]
@@ -2795,7 +2903,7 @@ def cmd_refresh_live(p, pv):
     if not LIVE:
         return answer("No dynamic layers to refresh.")
     done = refresh_live(force=True)
-    out = answer("\n".join(done) or "Dynamic layers are up to date.", {"modehelp": {"text": MODE_HELP["dynamic"] + "\n" + live_text()}})
+    out = answer("\n".join(done) or "Dynamic layers are up to date.")
     out["layers"] = [{"layer": n, "kind": L["kind"], "count": L["count"], "cells": L["dens_n"], "resolution": L["res"]}
                      for n, L in LIVE.items()]
     return out
@@ -2833,7 +2941,7 @@ def cmd_refresh_layers(p, pv):
             lines.append(f"{n}: couldn't refresh ({str(e).splitlines()[0][:160]})")
     if dyn:
         lines += refresh_live(force=True, only=set(dyn))
-    out = answer("\n".join(lines) + f"\n({time.time() - t0:.1f} s)", {"modehelp": {"text": MODE_HELP["dynamic"] + "\n" + live_text()}})
+    out = answer("\n".join(lines) + f"\n({time.time() - t0:.1f} s)")
     out["refreshed"], out["following"] = want, list(LIVE)
     if REATTACH.get("skipped"):
         out["not_followed"] = REATTACH["skipped"]
@@ -2844,7 +2952,7 @@ def cmd_stop_live(p, pv):
     n = len(LIVE)
     stop_live()
     return answer(f"Stopped {n} dynamic layer(s). They stay on the map as they are.",
-                  {"modehelp": {"text": MODE_HELP["dynamic"] + "\n" + live_text()}})
+                  {})
 
 
 def cmd_sql_layer(p, pv):
@@ -2911,8 +3019,9 @@ SCOPES = {"The selected table (Genie Agent)": "table", "The whole workspace (Gen
 
 
 def genie_scope(p, pv):
-    v = p.get("scope") or (pv.get("genieform") or {}).get("scope") or "table"
-    return SCOPES.get(v, v if v in ("table", "workspace") else "table")
+    v = p.get("scope") or (pv.get("askform") or {}).get("about") or "table"
+    v = ABOUT.get(v, SCOPES.get(v, v))
+    return v if v in ("table", "workspace") else "table"
 
 
 def start_genie(question, table, space_override, pv, s, scope="table"):
@@ -2928,7 +3037,7 @@ def start_genie(question, table, space_override, pv, s, scope="table"):
         GENIE["orphans"].append(old)
     CONN.setdefault("profile", s["profile"])
     CONN.setdefault("warehouse_id", s["warehouse_id"])
-    related = (pv.get("genieform") or {}).get("related", True) is not False
+    related = True
     job = GenieJob(question, table, (space_override or "").strip(), related, s, _limit({}, pv), scope)
     GENIE["job"] = job
     return job
@@ -3051,12 +3160,13 @@ def _require_genie():
 
 
 def cmd_ask_genie(p, pv):
+    ASK["last"] = "genie"
     _require_genie()
-    question = (pick(p, pv, "question", "genieform") or "").strip()
+    question = (pick(p, pv, "question", "askform") or "").strip()
     if not question:
         raise RuntimeError("Type a question for Genie.")
     table = p.get("table") or pv.get("tables") or ""
-    return _genie(question, table, pick(p, pv, "space", "genieform"), pv, background=QUIET[0] and not p.get("wait"),
+    return _genie(question, table, p.get("space"), pv, background=QUIET[0] and not p.get("wait"),
                   scope=genie_scope(p, pv))
 
 
@@ -3068,7 +3178,7 @@ def cmd_genie_follow(p, pv):
         question = follow[int(str(fid).lstrip("f"))]
     except (ValueError, IndexError, TypeError):
         raise RuntimeError("Choose a follow-up question.")
-    return _genie(question, p.get("table") or pv.get("tables") or "", pick(p, pv, "space", "genieform"), pv,
+    return _genie(question, p.get("table") or pv.get("tables") or "", p.get("space"), pv,
                   background=QUIET[0] and not p.get("wait"), scope=genie_scope(p, pv))
 
 
@@ -3086,10 +3196,11 @@ def ensure_models(s):
 
 
 def cmd_explain(p, pv):
+    ASK["last"] = "explain"
     s = settings()
     if not s.get("profile"):
         raise RuntimeError("Connect first: Explain this Map uses a model in your Databricks workspace.")
-    form = pv.get("explainform") or {}
+    form = {}
     models = ensure_models(s)
     model = p.get("model") or form.get("model") or (models[0] if models else DEFAULT_MODEL)
     prompt = (p.get("question") or form.get("question") or "").strip() or PROMPTS.get(p.get("prompt") or form.get("prompt") or "",
@@ -3150,7 +3261,7 @@ def cmd_save_genie_view(p, pv):
     if CONN.get("rt"):
         raise RuntimeError("Lakehouse Real-Time warehouses only run queries. Pick a Serverless or Pro warehouse, "
                            "Connect, then save the view.")
-    view = (p.get("view") or (pv.get("genieform") or {}).get("view") or "").strip()
+    view = (p.get("view") or "").strip()
     if not view:
         if not j.table or j.table.count(".") != 2:
             raise RuntimeError("Give the view a full name: catalog.schema.view_name.")
@@ -3375,7 +3486,47 @@ def cmd_lakebase_save(p, pv):
 LAKEBASE = {}
 
 
+def cmd_ask(p, pv):
+    """One question box: the selected table (Genie), all my data (Genie One) or this map (Explain)."""
+    form = pv.get("askform") or {}
+    question = (p.get("question") or form.get("question") or "").strip()
+    about = p.get("about") or form.get("about") or "table"
+    about = ABOUT.get(about, about)
+    s = settings()
+    if about == "map":
+        ASK["last"] = "explain"
+        out = cmd_explain({k: v for k, v in {"question": question or None, "wait": p.get("wait"),
+                                              "model": p.get("model")}.items() if v}, pv)
+    else:
+        if not s.get("genie_ok"):
+            raise RuntimeError(NO_GENIE)
+        if not question:
+            raise RuntimeError("Type a question first.")
+        if about == "table" and not (p.get("table") or pv.get("tables") or "").count(".") == 2 and not p.get("space"):
+            raise RuntimeError("Pick a table in the Map data tab first, or ask about \"All my data\".")
+        ASK["last"] = "genie"
+        out = cmd_ask_genie({k: v for k, v in {"question": question, "scope": about, "table": p.get("table"),
+                                                "space": p.get("space"), "wait": p.get("wait")}.items() if v}, pv)
+    out.setdefault("panel", {}).setdefault("items", {})
+    out["panel"]["items"] = merge(out["panel"]["items"], visibility("ask", None, settings(), pv), genie_items())
+    return out
+
+
+def cmd_ask_dialog(p, pv):
+    """The ribbon's Ask: a small dialog, answered in it (it waits for the answer)."""
+    return cmd_ask({**p, "wait": True}, pv)
+
+
+def cmd_add(p, pv):
+    """The panel's one Add button: the selected table (the plugin picks how), or the SQL form with 'Write SQL'."""
+    if p.get("sql") or pv.get("sqlmode"):
+        return cmd_sql_layer(p, pv)
+    return cmd_add_table({**p, "mode": p.get("mode") or "auto"}, pv)
+
+
 def cmd_genie_cancel(p, pv):
+    if explain_running() and ASK["last"] == "explain":
+        return cmd_explain_cancel(p, pv)
     j = GENIE["job"]
     if j is None or j.done:
         return answer("Genie isn't working on anything.", {"genie-cancel": {"enabled": False}})
@@ -3397,6 +3548,7 @@ def cmd_genie_new(p, pv):
 
 
 COMMANDS = {"connect": cmd_connect, "browse": cmd_browse, "add-table": cmd_add_table, "add-in-box": cmd_add_in_box, "add-tiles": cmd_add_tiles,
+            "add": cmd_add, "ask": cmd_ask, "ask-dialog": cmd_ask_dialog, "change-connection": cmd_change_connection,
             "save-genie-view": cmd_save_genie_view, "share-sources": cmd_share_sources, "open-shared": cmd_open_shared,
             "lakebase-connect": cmd_lakebase_connect, "lakebase-add": cmd_lakebase_add, "lakebase-save": cmd_lakebase_save,
             "sql-layer": cmd_sql_layer, "select-table": cmd_select_table, "panel-state": cmd_panel_state,
@@ -3423,7 +3575,7 @@ def run_command(msg):
                 raise
             except Exception as e:
                 log(f"Re-attach failed: {e}")
-        send({"ok": fn(req.get("params") or {}, pv), "id": msg.get("id")})
+        send({"ok": clean_panel(fn(req.get("params") or {}, pv)), "id": msg.get("id")})
     except SystemExit:
         raise
     except Exception as e:

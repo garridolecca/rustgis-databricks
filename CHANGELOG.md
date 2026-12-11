@@ -4,6 +4,14 @@ What changed in each release of the Databricks SQL plugin for RustGIS, newest fi
 
 ## v0.6.0 (unreleased)
 
+### A much simpler UI
+- **Its own Databricks ribbon tab:** four buttons (Databricks, Add to Map, Ask, Refresh) and a More menu, instead of 27 buttons on the Plugins tab.
+- **A panel that shows only the current step** (23 items, was 32): the connection once, then one line; two tabs, **Map data** and **Ask**.
+- **One Add to map** that picks the way itself (whole table / live layer / vector tiles) and says what it did in plain words.
+- **One Ask** for Genie, Genie One and Explain this Map, with *About: the selected table / all my data / this map*.
+- Options and SQL appear only when asked for (**More options**, **Write SQL instead**).
+
+
 ### Faster
 - **Connect in ~3 s** (was 30–46 s): Genie checks and the warehouse list in parallel; the catalog list and spatial-table scan in the background, with a per-catalog cache. `"wait": true` for the old behaviour.
 - **Lakehouse Real-Time tuning:** 0.1 s debounce and 10% padding on Real-Time warehouses; a one-time tip when refreshes are slow and the workspace has one.

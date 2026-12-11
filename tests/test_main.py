@@ -235,5 +235,37 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertFalse(m.from_cache("x", L, [2, 2, 8, 8], 7))
 
 
+class SimplePanelTests(unittest.TestCase):
+    def shown(self, section, s, pv=None):
+        return {k for k, v in m.visibility(section, None, s, pv or {}).items() if v["visible"]}
+
+    def test_first_run_shows_only_the_connection(self):
+        self.assertEqual(self.shown("map", {}), {"status", "result", "profile", "warehouse", "connect"})
+
+    def test_connected_map_tab_is_short_and_grows_on_request(self):
+        s = {"host": "h", "profile": "p", "warehouse_id": "w"}
+        base = self.shown("map", s)
+        self.assertEqual(base, {"status", "result", "section", "change-connection", "more", "sqlmode", "add",
+                                "catalog", "tables", "selected"})
+        self.assertIn("opts", self.shown("map", s, {"more": True}))
+        sql = self.shown("map", s, {"sqlmode": True})
+        self.assertIn("sqlform", sql)
+        self.assertNotIn("tables", sql)
+        self.assertEqual(m.visibility("map", None, s, {"sqlmode": True})["add"]["label"], "Run SQL and add to map")
+
+    def test_ask_tab_hides_what_does_not_apply(self):
+        s = {"host": "h", "profile": "p", "warehouse_id": "w"}
+        ask = self.shown("ask", s)
+        self.assertTrue({"askform", "ask", "genie-answer"} <= ask)
+        self.assertFalse({"genie-cancel", "followups", "save-genie-view", "tables"} & ask)
+
+    def test_panel_has_room(self):
+        here = os.path.join(os.path.dirname(__file__), "..")
+        manifest = json.load(open(os.path.join(here, "plugin.json"), encoding="utf-8"))
+        self.assertLessEqual(len(manifest["panel"]["items"]), 24)
+        tab = [i for g in manifest["tab"]["groups"] for i in g["items"]]
+        self.assertLessEqual(sum(1 for i in tab if isinstance(i, str)), 4)     # four ribbon buttons, then More
+
+
 if __name__ == "__main__":
     unittest.main()
